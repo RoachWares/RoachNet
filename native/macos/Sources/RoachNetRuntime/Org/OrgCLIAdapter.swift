@@ -78,6 +78,28 @@ struct OrgCLIAdapter: OrgAdapter {
             reasoningEffort: config.string("reasoningEffort", max: 20),
             extraAllowedTools: config.strings("allowedTools", maxItems: 32) ?? [],
             extraArguments: config.strings("extraArgs", maxItems: 32) ?? [])
+        request.useMyMCP = config.bool("useMyMCP") ?? false
+        request.skillsOff = config.strings("skillsOff", maxItems: OrgCLITools.maxSkills) ?? []
+        if kind == .codex, !(request.useMySetup && request.useMyMCP) {
+            let found = OrgCLICommand.codexServers(environment: environment, cwd: cwd)
+            if found.inProject {
+                return .failure(
+                    "A .codex/config.toml in this agent's folder defines MCP servers, and with MCP tools off RoachNet can't make sure Codex starts none of them, so the agent didn't run. Turn on MCP tools for this agent, or give it another folder.",
+                    code: "mcp_in_project")
+            }
+            if request.useMySetup, found.unsafe {
+                io.log(
+                    "system",
+                    "Your Codex config defines an MCP server RoachNet can't switch off by name, so this run leaves your Codex setup out. Turn on MCP tools for this agent to run it with your setup.\n"
+                )
+                request.useMySetup = false
+            } else if request.useMySetup {
+                request.codexServers = found.names
+            }
+        }
+        if kind == .claude, request.useMySetup, request.useMyMCP {
+            request.mcpServers = io.service.cliTools.rules(for: kind)
+        }
         let billing = defaultBilling(environment: environment, override: override)
 
         var attempt = execute(request, executable: executable, environment: environment, billing: billing, io: io)
@@ -86,7 +108,17 @@ struct OrgCLIAdapter: OrgAdapter {
             request.resume = nil
             attempt = execute(request, executable: executable, environment: environment, billing: billing, io: io)
         }
+        if kind == .claude {
+            if request.useMySetup, request.useMyMCP { io.service.cliTools.learn(kind, attempt.stream.mcpToolRules) }
+            io.service.cliTools.learnSkills(kind, attempt.stream.skills)
+        }
         var result = attempt.result
+        let version = attempt.stream.cliVersion ?? OrgCLIVersion.of(executable: executable)
+        result.checkedOutput = true
+        result.adapterVersion = version
+        result.unrecognizedEvents = attempt.stream.unrecognized
+        result.adapterNotice = attempt.stream.unrecognizedNotice(version: version)
+        if let notice = result.adapterNotice { io.log("system", notice + "\n") }
         if let id = attempt.stream.sessionId, !id.isEmpty {
             result.sessionState = sessions.saving(key, id: id, cwd: cwd)
         }
@@ -135,6 +167,7 @@ struct OrgCLIAdapter: OrgAdapter {
             ], metadata: JSONObject([("adapter", JSON(kind.rawValue))]))
         var environment = environment
         if let span { environment["TRACEPARENT"] = span.traceparent }
+        environment.merge(invocation.environment) { _, needed in needed }
         let stream = OrgCLIStream(kind: kind, trace: span, configuredModel: request.model, billing: billing) { line in
             io.log("stdout", line + "\n")
         }
@@ -185,6 +218,7 @@ struct OrgCLIAdapter: OrgAdapter {
                 try? writer.close()
             }
         }
+        let processes = OrgRunProcesses(leader: process.processIdentifier)
         var outcome = "succeeded"
         while process.isRunning {
             if io.isCancelled {
@@ -195,14 +229,10 @@ struct OrgCLIAdapter: OrgAdapter {
                 outcome = "timed_out"
                 break
             }
+            processes.watch()
             usleep(100_000)
         }
-        if process.isRunning {
-            process.terminate()
-            let grace = Date().addingTimeInterval(5)
-            while process.isRunning && Date() < grace { usleep(100_000) }
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
+        processes.end(grace: 5)
         process.waitUntilExit()
         stdout.fileHandleForReading.readabilityHandler = nil
         stderr.fileHandleForReading.readabilityHandler = nil

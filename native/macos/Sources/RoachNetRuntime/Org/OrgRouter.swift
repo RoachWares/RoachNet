@@ -111,13 +111,30 @@ extension NativeRuntime {
                 throw orgForbidden("Only the RoachNet owner can see the agents installed on this Mac.")
             }
             if segments.count == 1 && method == "GET" {
-                return ok(["adapters": .array(OrgCLIDetector.detectAll(refresh: query["refresh"] == "1").map(\.json))])
+                return ok([
+                    "adapters": .array(
+                        OrgCLIDetector.detectAll(refresh: query["refresh"] == "1").map { status in
+                            var json = status.json.object
+                            for (key, value) in org.cliTools.listing(for: status.kind).object { json[key] = value }
+                            return .object(json)
+                        })
+                ])
             }
             if segments.count == 3 && segments[2] == "test" && method == "POST" {
                 guard let kind = OrgCLIKind.from(segments[1]) else { throw orgNotFound("Adapter") }
-                return ok(OrgCLIProbe.test(kind, try body()))
+                return ok(OrgCLIProbe.test(kind, try body(), tools: org.cliTools))
             }
             throw orgNotFound("Org route")
+        }
+        if segments == ["webhook-door"] {
+            guard actor.isOwner else {
+                throw orgForbidden("Only the RoachNet owner can open or shut the webhook door.")
+            }
+            switch method {
+            case "GET": return ok(org.webhookDoor.status())
+            case "PUT", "PATCH": return ok(try org.webhookDoor.configure(try body()))
+            default: throw orgNotFound("Org route")
+            }
         }
         if segments == ["users"] {
             if method == "GET" { return ok(try org.listUsers(actor)) }

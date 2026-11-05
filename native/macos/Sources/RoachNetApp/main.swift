@@ -367,6 +367,8 @@ struct RoachClawContextPermissions: Codable, Hashable {
     var archives = true
     var projects = true
     var roachnet = true
+    var cloud = false
+    var devOpenFile = false
 
     private enum CodingKeys: String, CodingKey {
         case vault
@@ -374,6 +376,8 @@ struct RoachClawContextPermissions: Codable, Hashable {
         case archives
         case projects
         case roachnet
+        case cloud
+        case devOpenFile
     }
 
     init(vault: Bool = true, arcade: Bool = true, archives: Bool = true, projects: Bool = true, roachnet: Bool = true) {
@@ -391,6 +395,8 @@ struct RoachClawContextPermissions: Codable, Hashable {
         archives = try container.decodeIfPresent(Bool.self, forKey: .archives) ?? true
         projects = try container.decodeIfPresent(Bool.self, forKey: .projects) ?? true
         roachnet = try container.decodeIfPresent(Bool.self, forKey: .roachnet) ?? true
+        cloud = try container.decodeIfPresent(Bool.self, forKey: .cloud) ?? false
+        devOpenFile = try container.decodeIfPresent(Bool.self, forKey: .devOpenFile) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -400,6 +406,8 @@ struct RoachClawContextPermissions: Codable, Hashable {
         try container.encode(archives, forKey: .archives)
         try container.encode(projects, forKey: .projects)
         try container.encode(roachnet, forKey: .roachnet)
+        try container.encode(cloud, forKey: .cloud)
+        try container.encode(devOpenFile, forKey: .devOpenFile)
     }
 
     func isEnabled(_ scope: RoachClawContextScope) -> Bool {
@@ -2580,7 +2588,7 @@ final class WorkspaceModel: ObservableObject {
     func modelWhereLabel(for modelName: String) -> String {
         isHostedModel(modelName) ? "Hosted model" : modelState(for: modelName).whereLabel
     }
-    private func isHostedModel(_ modelName: String) -> Bool {
+    func isHostedModel(_ modelName: String) -> Bool {
         isCloudModel(modelName) || RoachPlanModel.label(modelName) != nil
     }
     var activeModelPullCount: Int {
@@ -2701,6 +2709,26 @@ final class WorkspaceModel: ObservableObject {
             enabled
             ? "RoachClaw can now read all local context, including the Vault."
             : "RoachClaw no longer reads all local context."
+        errorLine = nil
+    }
+
+    func setRoachClawContextForCloudModels(_ allowed: Bool) {
+        roachClawContextPermissions.cloud = allowed
+        persistRoachClawContextPermissions()
+        statusLine =
+            allowed
+            ? "Cloud models now get the names and counts of what RoachClaw may read, never a file's contents."
+            : "Cloud models no longer get any of RoachClaw's local context."
+        errorLine = nil
+    }
+
+    func setDevOpenFileForCloudModels(_ allowed: Bool) {
+        roachClawContextPermissions.devOpenFile = allowed
+        persistRoachClawContextPermissions()
+        statusLine =
+            allowed
+            ? "Cloud models now get the file open in Dev when they answer there."
+            : "Dev's open file now goes to models on this Mac only."
         errorLine = nil
     }
 
@@ -3003,7 +3031,7 @@ final class WorkspaceModel: ObservableObject {
                 using: currentConfig,
                 model: primaryModel,
                 prompt: composedRoachBrainPrompt(
-                    from: trimmedPrompt, matches: brainMatches, mode: "RoachClaw workbench"),
+                    from: trimmedPrompt, matches: brainMatches, mode: "RoachClaw workbench", model: primaryModel),
                 timeout: primaryTimeout
             )
             try? RoachBrainStore.markAccessed(memoryIDs: brainMatches.map(\.id), storagePath: storagePath)
@@ -3030,7 +3058,8 @@ final class WorkspaceModel: ObservableObject {
                         using: currentConfig,
                         model: fallbackModel,
                         prompt: composedRoachBrainPrompt(
-                            from: trimmedPrompt, matches: brainMatches, mode: "RoachClaw workbench"),
+                            from: trimmedPrompt, matches: brainMatches, mode: "RoachClaw workbench",
+                            model: fallbackModel),
                         timeout: 45
                     )
                     try? RoachBrainStore.markAccessed(memoryIDs: brainMatches.map(\.id), storagePath: storagePath)
@@ -3134,7 +3163,7 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    func requestDeveloperAssist(prompt: String) async throws -> String {
+    func requestDeveloperAssist(compose: (DeveloperAssistAudience) -> String?) async throws -> DeveloperAssistReply {
         guard setupCompleted else {
             throw NSError(
                 domain: "RoachNetDeveloperAssist", code: 1,
@@ -3143,56 +3172,36 @@ final class WorkspaceModel: ObservableObject {
                 ])
         }
 
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty else {
-            throw NSError(
-                domain: "RoachNetDeveloperAssist", code: 2,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "Enter a coding task before asking RoachClaw."
-                ])
-        }
-
         let currentConfig = config
         if snapshot?.roachClaw.ready != true {
             await bootstrapRoachClawIfNeeded(using: currentConfig)
         }
 
-        let selectedModel = resolvedChatModel()
-        let brainMatches = roachBrainContextMatches(for: trimmedPrompt, tags: ["dev", "assist"])
-        let preferredCloudModel = preferredCloudChatModel(excluding: selectedModel)
-        let shouldPreferCloudWarmupLane =
-            snapshot?.roachClaw.ready != true && snapshot?.internetConnected == true && preferredCloudModel != nil
-        let primaryModel = shouldPreferCloudWarmupLane ? (preferredCloudModel ?? selectedModel) : selectedModel
-        let primaryTimeout: TimeInterval = isCloudModel(primaryModel) ? 45 : 30
-
-        do {
-            let response = try await ManagedAppRuntimeBridge.shared.sendChat(
-                using: currentConfig,
-                model: primaryModel,
-                prompt: composedRoachBrainPrompt(from: trimmedPrompt, matches: brainMatches, mode: "Dev Studio assist"),
-                timeout: primaryTimeout
-            )
-            try? RoachBrainStore.markAccessed(memoryIDs: brainMatches.map(\.id), storagePath: storagePath)
-            rememberRoachClawExchange(
-                prompt: trimmedPrompt, response: response, model: primaryModel, extraTags: ["dev", "assist"])
-            return response
-        } catch {
-            if !isCloudModel(primaryModel), let fallbackModel = preferredCloudChatModel(excluding: primaryModel) {
-                let response = try await ManagedAppRuntimeBridge.shared.sendChat(
-                    using: currentConfig,
-                    model: fallbackModel,
-                    prompt: composedRoachBrainPrompt(
-                        from: trimmedPrompt, matches: brainMatches, mode: "Dev Studio assist"),
-                    timeout: 45
+        return try await DeveloperAssistFlow.run(
+            selected: resolvedChatModel(),
+            cloudModel: { self.preferredCloudChatModel(excluding: $0) },
+            warmingUp: snapshot?.roachClaw.ready != true && snapshot?.internetConnected == true,
+            isCloudModel: { self.isCloudModel($0) },
+            isHostedModel: { self.isHostedModel($0) },
+            openFileAllowed: roachClawContextPermissions.devOpenFile,
+            compose: compose,
+            send: { model, prompt, audience, timeout in
+                let matches = RoachBrainStore.matches(
+                    self.roachBrainContextMatches(for: prompt, tags: ["dev", "assist"]),
+                    forHostedModel: audience.isHosted,
+                    isHostedModel: { self.isHostedModel($0) }
                 )
-                try? RoachBrainStore.markAccessed(memoryIDs: brainMatches.map(\.id), storagePath: storagePath)
-                rememberRoachClawExchange(
-                    prompt: trimmedPrompt, response: response, model: fallbackModel,
-                    extraTags: ["dev", "assist", "cloud"])
-                return response
+                let answer = try await ManagedAppRuntimeBridge.shared.sendChat(
+                    using: currentConfig,
+                    model: model,
+                    prompt: self.composedRoachBrainPrompt(
+                        from: prompt, matches: matches, mode: "Dev Studio assist", model: model),
+                    timeout: timeout
+                )
+                try? RoachBrainStore.markAccessed(memoryIDs: matches.map(\.id), storagePath: self.storagePath)
+                return answer
             }
-            throw error
-        }
+        )
     }
 
     func saveLatestRoachClawResponseToRoachBrain() {
@@ -3850,25 +3859,31 @@ final class WorkspaceModel: ObservableObject {
         )
     }
 
-    func permissionedRoachClawContextBlock() -> String {
+    func permissionedRoachClawContextBlock(forCloudModel: Bool) -> String {
+        let share = RoachClawContextSupport.localContextShare(
+            forCloudModel: forCloudModel,
+            cloudAllowed: roachClawContextPermissions.cloud
+        )
+        guard share != .nothing else { return "" }
+        let withContents = share == .everything
         var sections: [String] = []
 
         if roachClawContextPermissions.vault {
             let files = (snapshot?.knowledgeFiles ?? []).prefix(8).map {
                 URL(fileURLWithPath: $0).lastPathComponent
             }
-            let excerptableVaultFiles = (snapshot?.knowledgeFiles ?? [])
-                .compactMap { path -> URL? in
-                    let url = URL(fileURLWithPath: path)
-                    return RoachClawContextSupport.textExcerpt(for: url, maxCharacters: 260) == nil ? nil : url
-                }
-                .prefix(2)
-            let importedVaultNoteSamples =
-                selectedImportedVaultID
-                .flatMap { selectedID in importedObsidianVaults.first(where: { $0.id == selectedID }) }
-                .map { VaultWorkspaceStore.noteURLs(in: $0, limit: 3) }
-                ?? importedObsidianVaults.first.map { VaultWorkspaceStore.noteURLs(in: $0, limit: 3) }
-                ?? []
+            let vaultFileExcerpts = withContents ? indexedVaultFileExcerpts(count: 2) : []
+            let importedVaultNoteSamples: [URL]
+            if withContents {
+                importedVaultNoteSamples =
+                    selectedImportedVaultID
+                    .flatMap { selectedID in importedObsidianVaults.first(where: { $0.id == selectedID }) }
+                    .map { VaultWorkspaceStore.noteURLs(in: $0, limit: 3) }
+                    ?? importedObsidianVaults.first.map { VaultWorkspaceStore.noteURLs(in: $0, limit: 3) }
+                    ?? []
+            } else {
+                importedVaultNoteSamples = []
+            }
             let installedMapCollections = (snapshot?.mapCollections ?? [])
                 .filter { ($0.installed_count ?? 0) > 0 }
                 .prefix(4)
@@ -3934,7 +3949,9 @@ final class WorkspaceModel: ObservableObject {
             }
             if let presentedVaultAsset {
                 lines.append("- Open preview: \(presentedVaultAsset.title) [\(presentedVaultAsset.subtitle)]")
-                if let excerpt = RoachClawContextSupport.textExcerpt(for: presentedVaultAsset.url, maxCharacters: 320) {
+                if withContents,
+                    let excerpt = RoachClawContextSupport.textExcerpt(for: presentedVaultAsset.url, maxCharacters: 320)
+                {
                     lines.append("- Open asset excerpt:")
                     lines.append(excerpt)
                 }
@@ -3945,11 +3962,9 @@ final class WorkspaceModel: ObservableObject {
                     lines.append(excerpt)
                 }
             }
-            for sampleURL in excerptableVaultFiles {
-                if let excerpt = RoachClawContextSupport.textExcerpt(for: sampleURL, maxCharacters: 220) {
-                    lines.append("- Indexed file excerpt [\(sampleURL.lastPathComponent)]:")
-                    lines.append(excerpt)
-                }
+            for excerpt in vaultFileExcerpts {
+                lines.append("- Indexed file excerpt [\(excerpt.name)]:")
+                lines.append(excerpt.text)
             }
             sections.append(lines.joined(separator: "\n"))
         }
@@ -4053,28 +4068,35 @@ final class WorkspaceModel: ObservableObject {
             """
     }
 
-    private func composedRoachBrainPrompt(from prompt: String, matches: [RoachBrainMatch], mode: String) -> String {
-        let contextBlock = RoachBrainStore.contextBlock(for: matches)
-        let wikiContextBlock = RoachBrainWikiStore.contextBlock(
-            storagePath: storagePath, query: prompt, matches: matches)
-        let operatorProtocolBlock = RoachBrainWikiStore.operatorProtocolBlock()
-        let researchProtocolBlock = RoachBrainWikiStore.researchProtocolBlock()
-        let localContextBlock = permissionedRoachClawContextBlock()
-        let contextSections = [
-            operatorProtocolBlock, researchProtocolBlock, contextBlock, wikiContextBlock, localContextBlock,
-        ].filter { !$0.isEmpty }
-        guard !contextSections.isEmpty else { return prompt }
+    private func indexedVaultFileExcerpts(count: Int) -> [(name: String, text: String)] {
+        let urls = RoachClawContextSupport.vaultFileURLs(
+            snapshot?.knowledgeFiles ?? [],
+            vaultRoot: VaultDropImportSupport.vaultRootURL(storagePath: storagePath),
+            limit: 8
+        )
+        var excerpts: [(name: String, text: String)] = []
+        for url in urls {
+            guard excerpts.count < count else { break }
+            if let text = RoachClawContextSupport.textExcerpt(for: url, maxCharacters: 220) {
+                excerpts.append((name: url.lastPathComponent, text: text))
+            }
+        }
+        return excerpts
+    }
 
-        return """
-            You are responding inside \(mode).
-
-            \(contextSections.joined(separator: "\n\n"))
-
-            Use the extra context only if it materially helps this request.
-
-            User request:
-            \(prompt)
-            """
+    private func composedRoachBrainPrompt(from prompt: String, matches: [RoachBrainMatch], mode: String, model: String)
+        -> String
+    {
+        let hosted = isHostedModel(model)
+        return RoachClawContextSupport.roachBrainPrompt(
+            prompt,
+            mode: mode,
+            matches: matches,
+            hosted: hosted,
+            storagePath: storagePath,
+            localContextBlock: permissionedRoachClawContextBlock(forCloudModel: hosted),
+            isHostedModel: { self.isHostedModel($0) }
+        )
     }
 
     private func currentProjectLaneNames(limit: Int) -> [String] {
@@ -5184,7 +5206,9 @@ private struct GlobalRoachClawPanel: View {
                 RoachSectionHeader(
                     "Context",
                     title: "What RoachClaw sees.",
-                    detail: nil
+                    detail: model.roachClawContextPermissions.cloud
+                        ? "Cloud models see names and counts, never a file's contents."
+                        : "Local models only. Cloud models get none of it."
                 )
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 142), spacing: 8)], alignment: .leading, spacing: 8) {

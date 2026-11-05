@@ -38,7 +38,9 @@ extension NativeModelServer {
     }
 
     func answerOllama(_ body: JSON, chat: Bool, traceparent: String?, plans: Bool) throws -> HTTPResponse {
-        let request = chat ? try ModelRequest.ollamaChat(body) : try ModelRequest.ollamaGenerate(body)
+        var parsed = chat ? try ModelRequest.ollamaChat(body) : try ModelRequest.ollamaGenerate(body)
+        parsed.planTools = plans && chat && body["roachnet_plan_tools"].boolValue == true
+        let request = parsed
         try NativeModelServer.requirePlans(request, plans)
         let empty =
             chat ? request.messages.isEmpty : (request.rawPrompt ?? request.messages.last?.content ?? "").isEmpty

@@ -1,4 +1,5 @@
 import Foundation
+import RoachNetCore
 
 #if canImport(PDFKit)
 import PDFKit
@@ -201,25 +202,107 @@ enum VaultPreviewKind: Equatable {
 enum RoachClawContextSupport {
     private static let excerptableExtensions = VaultPreviewAssetSupport.textExtensions.union(["rtf"])
 
+    enum LocalContextShare: Equatable {
+        case everything
+        case listsOnly
+        case nothing
+    }
+
+    private static let excerptReadLimit = 64 * 1024
+
+    static func localContextShare(forCloudModel: Bool, cloudAllowed: Bool) -> LocalContextShare {
+        guard forCloudModel else { return .everything }
+        return cloudAllowed ? .listsOnly : .nothing
+    }
+
+    static func roachBrainPrompt(
+        _ prompt: String,
+        mode: String,
+        matches: [RoachBrainMatch],
+        hosted: Bool,
+        storagePath: String,
+        localContextBlock: String,
+        isHostedModel: (String) -> Bool
+    ) -> String {
+        let shared = RoachBrainStore.matches(matches, forHostedModel: hosted, isHostedModel: isHostedModel)
+        let contextBlock = RoachBrainStore.contextBlock(for: shared)
+        let wikiContextBlock = RoachBrainWikiStore.contextBlock(
+            storagePath: storagePath, query: prompt, matches: shared, onlyMatchedPages: hosted)
+        let operatorProtocolBlock = RoachBrainWikiStore.operatorProtocolBlock()
+        let researchProtocolBlock = RoachBrainWikiStore.researchProtocolBlock()
+        let contextSections = [
+            operatorProtocolBlock, researchProtocolBlock, contextBlock, wikiContextBlock, localContextBlock,
+        ].filter { !$0.isEmpty }
+        guard !contextSections.isEmpty else { return prompt }
+
+        return """
+            You are responding inside \(mode).
+
+            \(contextSections.joined(separator: "\n\n"))
+
+            Use the extra context only if it materially helps this request.
+
+            User request:
+            \(prompt)
+            """
+    }
+
+    static func vaultFileURLs(_ relativePaths: [String], vaultRoot: URL, limit: Int) -> [URL] {
+        let root = vaultRoot.resolvingSymlinksInPath().standardizedFileURL
+        var seen = Set<String>()
+        var found: [URL] = []
+        for relativePath in relativePaths {
+            guard found.count < limit else { break }
+            let parts = relativePath.split(separator: "/")
+            guard !relativePath.hasPrefix("/"), !parts.isEmpty, !parts.contains("..") else { continue }
+            let target = root.appendingPathComponent(parts.joined(separator: "/"))
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            let kind = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.type] as? FileAttributeType
+            guard
+                target.path.hasPrefix(root.path + "/"),
+                kind == .typeRegular,
+                seen.insert(target.path).inserted
+            else {
+                continue
+            }
+            found.append(target)
+        }
+        return found
+    }
+
     static func textExcerpt(for url: URL, maxCharacters: Int = 420) -> String? {
         guard !url.hasDirectoryPath else { return nil }
 
         let fileExtension = url.pathExtension.lowercased()
 
         if excerptableExtensions.contains(fileExtension) {
-            guard let text = try? VaultPreviewAssetSupport.loadText(from: url), !text.isEmpty else {
+            guard let text = try? textPrefix(of: url, maxBytes: excerptReadLimit), !text.isEmpty else {
                 return nil
             }
             return normalizedExcerpt(text, maxCharacters: maxCharacters)
         }
 
         #if canImport(PDFKit)
-        if fileExtension == "pdf", let text = PDFDocument(url: url)?.string {
+        if fileExtension == "pdf", let document = PDFDocument(url: url) {
+            var text = ""
+            var pageIndex = 0
+            while pageIndex < min(document.pageCount, 8), text.count < maxCharacters * 4 {
+                text += (document.page(at: pageIndex)?.string ?? "") + "\n"
+                pageIndex += 1
+            }
             return normalizedExcerpt(text, maxCharacters: maxCharacters)
         }
         #endif
 
         return nil
+    }
+
+    static func textPrefix(of url: URL, maxBytes: Int) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: maxBytes) ?? Data()
+        return String(decoding: data, as: UTF8.self)
     }
 
     static func normalizedExcerpt(_ text: String, maxCharacters: Int) -> String? {

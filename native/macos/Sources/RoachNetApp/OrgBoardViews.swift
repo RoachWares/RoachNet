@@ -5,6 +5,7 @@ import SwiftUI
 enum OrgBoardSection: String, CaseIterable, Identifiable {
     case desk = "Desk"
     case issues = "Issues"
+    case goals = "Goals"
     case chart = "Org chart"
     case routines = "Routines"
     case budgets = "Budgets"
@@ -37,6 +38,19 @@ struct OrgDeskIssue: Decodable, Identifiable, Hashable {
     var isOpen: Bool { !["done", "cancelled"].contains(status) }
 }
 
+struct OrgDeskGoal: Decodable, Identifiable, Hashable {
+    let id: String
+    let title: String
+    let description: String?
+    let level: String
+    let status: String
+    let parentId: String?
+    let ownerAgentId: String?
+    let updatedAt: String?
+
+    var isOpen: Bool { status == "planned" || status == "active" }
+}
+
 struct OrgDeskComment: Decodable, Identifiable, Hashable {
     let id: String
     let body: String
@@ -62,6 +76,9 @@ struct OrgDeskRoutineTrigger: Decodable, Hashable {
     let timezone: String?
     let nextRunAt: String?
     let lastFiredAt: String?
+    var label: String?
+    var publicId: String?
+    var signingMode: String?
 }
 
 struct OrgDeskRoutine: Decodable, Identifiable, Hashable {
@@ -104,6 +121,8 @@ struct OrgDeskIncident: Decodable, Identifiable, Hashable {
 enum OrgDeskWords {
     static let issueStatuses = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]
     static let priorities = ["critical", "high", "medium", "low"]
+    static let goalLevels = ["company", "team", "agent", "task"]
+    static let goalStatuses = ["planned", "active", "achieved", "cancelled"]
 
     static func status(_ raw: String) -> String {
         switch raw {
@@ -118,9 +137,9 @@ enum OrgDeskWords {
     static func statusAccent(_ raw: String) -> Color {
         switch raw {
         case "in_progress", "running", "active": return RoachPalette.green
-        case "in_review", "todo", "idle": return RoachPalette.cyan
+        case "in_review", "todo", "idle", "planned": return RoachPalette.cyan
         case "blocked", "error", "paused": return RoachPalette.bronze
-        case "done": return RoachPalette.magenta
+        case "done", "achieved": return RoachPalette.magenta
         default: return RoachPalette.muted
         }
     }
@@ -152,6 +171,7 @@ enum OrgDeskWords {
 final class OrgBoardStore: ObservableObject {
     @Published var issues: [OrgDeskIssue] = []
     @Published var issueTotal = 0
+    @Published var goals: [OrgDeskGoal] = []
     @Published var comments: [String: [OrgDeskComment]] = [:]
     @Published var chart: [OrgDeskChartNode] = []
     @Published var routines: [OrgDeskRoutine] = []
@@ -178,6 +198,9 @@ final class OrgBoardStore: ObservableObject {
                 let list: List = try await request("GET", "/api/org/companies/\(cid)/issues?limit=300", nil, config)
                 issues = list.issues
                 issueTotal = list.total ?? list.issues.count
+            case .goals:
+                struct List: Decodable { let goals: [OrgDeskGoal] }
+                goals = (try await request("GET", "/api/org/companies/\(cid)/goals", nil, config) as List).goals
             case .chart:
                 struct Chart: Decodable { let roots: [OrgDeskChartNode] }
                 chart = (try await request("GET", "/api/org/companies/\(cid)/org-chart", nil, config) as Chart).roots
@@ -603,6 +626,7 @@ struct OrgRoutinesBoard: View {
     @State private var title = ""
     @State private var assignee = ""
     @State private var cron = OrgDeskWords.schedulePresets[1].cron
+    @StateObject private var door = OrgWebhookDoorStore()
 
     private var workers: [OrgDeskAgent] { agents.filter { !["terminated", "pending_approval"].contains($0.status) } }
 
@@ -656,7 +680,9 @@ struct OrgRoutinesBoard: View {
                     }
                 }
             }
+            OrgWebhookDoorPanel(door: door, routines: store.routines, config: config)
         }
+        .task { await door.load(using: config) }
     }
 
     private func create() {
@@ -689,6 +715,7 @@ struct OrgRoutinesBoard: View {
                 Text(routineDetail(routine))
                     .font(.roach(size: 11))
                     .foregroundStyle(RoachPalette.muted)
+                OrgRoutineWebhookLine(routine: routine, door: door, board: store, companyID: companyID, config: config)
             }
             Spacer(minLength: 12)
             Button("Run now") {

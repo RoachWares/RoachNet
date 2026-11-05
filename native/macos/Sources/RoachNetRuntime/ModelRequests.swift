@@ -23,6 +23,7 @@ struct ModelRequest {
     var keepAlive: JSON = .undefined
     var stream = false
     var includeUsage = false
+    var planTools = false
 
     var effectiveTools: [ToolSpec] { toolChoice == .none ? [] : tools }
 

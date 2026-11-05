@@ -22,6 +22,7 @@ struct DeveloperDocument: Identifiable, Hashable {
     let relativePath: String
     var text: String
     var isDirty: Bool
+    var hasByteOrderMark = false
 }
 
 struct SecretScopeSummary: Identifiable, Hashable {
@@ -225,7 +226,8 @@ final class DevWorkspaceModel: ObservableObject {
     @Published var workspaceRootPath = ""
     @Published var projectsRootPath = ""
     @Published var installPath = ""
-    @Published var importStatus = "Dev is ready."
+    static let readyStatus = "Dev is ready."
+    @Published var importStatus = DevWorkspaceModel.readyStatus
     @Published var lastError: String?
     @Published var fileSearchQuery = ""
     @Published var fileTree: [DeveloperFileNode] = []
@@ -282,6 +284,22 @@ final class DevWorkspaceModel: ObservableObject {
         return openDocuments.first(where: { $0.id == activeDocumentID })
     }
 
+    var confirmDiscard: @MainActor (DeveloperDocument) -> Bool = DevWorkspaceModel.askToDiscard
+
+    var showsStatus: Bool {
+        importStatus != Self.readyStatus
+    }
+
+    static func askToDiscard(_ document: DeveloperDocument) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Close without saving?"
+        alert.informativeText = "\(document.relativePath) has changes that aren't saved. Closing it loses them."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Close Without Saving")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     var selectedSecret: RoachNetSecretRecord? {
         guard let selectedSecretID else { return nil }
         return secretRecords.first(where: { $0.id == selectedSecretID })
@@ -305,10 +323,10 @@ final class DevWorkspaceModel: ObservableObject {
     }
 
     var currentProjectName: String {
-        if let firstSegment = activeDocument?.relativePath.split(separator: "/").first {
-            return String(firstSegment)
+        if let segments = activeDocument?.relativePath.split(separator: "/") {
+            return segments.count > 1 ? String(segments[0]) : "Workspace"
         }
-        return fileTree.first?.name ?? "Workspace"
+        return fileTree.first(where: \.isDirectory)?.name ?? "Workspace"
     }
 
     var activeDocumentLabel: String {
@@ -323,9 +341,13 @@ final class DevWorkspaceModel: ObservableObject {
         )
     }
 
+    static func lines(in text: String) -> [Substring] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    }
+
     var activeDocumentLineCount: Int {
         guard let activeDocument else { return 0 }
-        return max(activeDocument.text.components(separatedBy: .newlines).count, 1)
+        return max(Self.lines(in: activeDocument.text).count, 1)
     }
 
     var activeDocumentCharacterCount: Int {
@@ -386,7 +408,7 @@ final class DevWorkspaceModel: ObservableObject {
     }
 
     var terminalOutputLineCount: Int {
-        max(terminalOutput.components(separatedBy: .newlines).count, terminalOutput.isEmpty ? 0 : 1)
+        max(Self.lines(in: terminalOutput).count, terminalOutput.isEmpty ? 0 : 1)
     }
 
     var terminalViewportHeight: CGFloat {
@@ -739,7 +761,7 @@ final class DevWorkspaceModel: ObservableObject {
             loadSecrets(storagePath: storagePath)
             loadRoachBrain(storagePath: storagePath)
             ensureTerminalSessionIfNeeded()
-            importStatus = "Dev is ready."
+            importStatus = Self.readyStatus
             lastError = nil
         } catch {
             lastError = error.localizedDescription
@@ -775,28 +797,49 @@ final class DevWorkspaceModel: ObservableObject {
         guard panel.runModal() == .OK, let sourceURL = panel.url else { return }
 
         do {
-            let destinationRoot = URL(fileURLWithPath: projectsRootPath)
-            let destinationURL = destinationRoot.appendingPathComponent(sourceURL.lastPathComponent, isDirectory: true)
-            let fileManager = FileManager.default
-
-            if fileManager.fileExists(atPath: destinationURL.path) {
-                throw NSError(
-                    domain: "RoachNetDevWorkspace",
-                    code: 4,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "A project named \(sourceURL.lastPathComponent) is already in the RoachNet workspace. Rename one of them, then import again."
-                    ]
-                )
-            }
-
-            try fileManager.copyItem(at: sourceURL, to: destinationURL)
-            importStatus = "Imported \(sourceURL.lastPathComponent)."
-            reloadWorkspace()
+            try importFolder(sourceURL)
         } catch {
             lastError = error.localizedDescription
             importStatus = "Couldn't import the project."
         }
+    }
+
+    func importFolder(_ sourceURL: URL) throws {
+        let destinationRoot = URL(fileURLWithPath: projectsRootPath)
+        let destinationURL = try placeInsideProjects(sourceURL.lastPathComponent)
+        let fileManager = FileManager.default
+
+        if Self.folder(sourceURL, holds: destinationRoot) {
+            throw NSError(
+                domain: "RoachNetDevWorkspace",
+                code: 5,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "\(sourceURL.lastPathComponent) holds the RoachNet projects folder, so it can't be copied into it. Pick a folder outside it."
+                ]
+            )
+        }
+
+        if fileManager.fileExists(atPath: destinationURL.path) {
+            throw NSError(
+                domain: "RoachNetDevWorkspace",
+                code: 4,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "A project named \(sourceURL.lastPathComponent) is already in the RoachNet workspace. Rename one of them, then import again."
+                ]
+            )
+        }
+
+        try fileManager.copyItem(at: sourceURL, to: destinationURL)
+        importStatus = "Imported \(sourceURL.lastPathComponent)."
+        reloadWorkspace()
+    }
+
+    static func folder(_ folder: URL, holds inner: URL) -> Bool {
+        let outer = folder.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let path = inner.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        return path.count >= outer.count && Array(path.prefix(outer.count)) == outer
     }
 
     func createProject() {
@@ -834,61 +877,7 @@ final class DevWorkspaceModel: ObservableObject {
         }
 
         do {
-            let projectURL = URL(fileURLWithPath: projectsRootPath).appendingPathComponent(
-                projectName, isDirectory: true)
-            let sourceURL = projectURL.appendingPathComponent("src", isDirectory: true)
-            let notesURL = projectURL.appendingPathComponent("notes", isDirectory: true)
-            let fileManager = FileManager.default
-
-            guard !fileManager.fileExists(atPath: projectURL.path) else {
-                throw NSError(
-                    domain: "RoachNetDevWorkspace",
-                    code: 12,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "A project named \(projectName) is already in the RoachNet workspace. Pick another name."
-                    ]
-                )
-            }
-
-            try fileManager.createDirectory(at: sourceURL, withIntermediateDirectories: true)
-            try fileManager.createDirectory(at: notesURL, withIntermediateDirectories: true)
-
-            let starter = projectStarter(projectName: projectName, language: selectedLanguage)
-
-            try """
-            # \(projectName)
-
-            Created inside RoachNet Dev Studio.
-
-            Starter lane:
-            - \(selectedLanguage)
-
-            - Keep source in `src/`
-            - Keep specs, notes, and prompts in `notes/`
-            - Use the built-in shell and RoachClaw assist without leaving the vault
-            """.write(
-                to: projectURL.appendingPathComponent("README.md"),
-                atomically: true,
-                encoding: .utf8
-            )
-
-            try starter.contents.write(
-                to: sourceURL.appendingPathComponent(starter.fileName),
-                atomically: true,
-                encoding: .utf8
-            )
-
-            try """
-            Goal:
-            - Define the first feature, command flow, and tests here.
-            - Record the runtime, secrets, and release assumptions before the first deploy.
-            """.write(
-                to: notesURL.appendingPathComponent("plan.md"),
-                atomically: true,
-                encoding: .utf8
-            )
-
+            let projectURL = try makeProject(named: projectName, language: selectedLanguage)
             reloadWorkspace()
             try open(url: projectURL.appendingPathComponent("README.md"))
             importStatus = "Created \(projectName) in the RoachNet workspace."
@@ -899,14 +888,70 @@ final class DevWorkspaceModel: ObservableObject {
         }
     }
 
+    func makeProject(named projectName: String, language selectedLanguage: String) throws -> URL {
+        let projectURL = try placeInsideProjects(projectName)
+        let sourceURL = projectURL.appendingPathComponent("src", isDirectory: true)
+        let notesURL = projectURL.appendingPathComponent("notes", isDirectory: true)
+        let fileManager = FileManager.default
+
+        guard !fileManager.fileExists(atPath: projectURL.path) else {
+            throw NSError(
+                domain: "RoachNetDevWorkspace",
+                code: 12,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "A project named \(projectName) is already in the RoachNet workspace. Pick another name."
+                ]
+            )
+        }
+
+        try fileManager.createDirectory(at: sourceURL, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: notesURL, withIntermediateDirectories: true)
+
+        let starter = projectStarter(projectName: projectName, language: selectedLanguage)
+
+        try """
+        # \(projectName)
+
+        Created inside RoachNet Dev Studio.
+
+        Starter lane:
+        - \(selectedLanguage)
+
+        - Keep source in `src/`
+        - Keep specs, notes, and prompts in `notes/`
+        - Use the built-in shell and RoachClaw assist without leaving the vault
+        """.write(
+            to: projectURL.appendingPathComponent("README.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        try starter.contents.write(
+            to: sourceURL.appendingPathComponent(starter.fileName),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        try """
+        Goal:
+        - Define the first feature, command flow, and tests here.
+        - Record the runtime, secrets, and release assumptions before the first deploy.
+        """.write(
+            to: notesURL.appendingPathComponent("plan.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        return projectURL
+    }
+
     func createScratchFile() {
         guard !projectsRootPath.isEmpty else { return }
 
         do {
-            let workspaceURL = URL(fileURLWithPath: projectsRootPath)
             let formatter = DateFormatter()
             formatter.dateFormat = "yyyyMMdd-HHmmss"
-            let scratchDirectory = workspaceURL.appendingPathComponent("scratch", isDirectory: true)
+            let scratchDirectory = try placeInsideProjects("scratch")
             try FileManager.default.createDirectory(at: scratchDirectory, withIntermediateDirectories: true)
 
             let fileURL = scratchDirectory.appendingPathComponent("scratch-\(formatter.string(from: Date())).md")
@@ -952,24 +997,7 @@ final class DevWorkspaceModel: ObservableObject {
         }
 
         do {
-            let projectsRootURL = URL(fileURLWithPath: projectsRootPath)
-            let fileURL = projectsRootURL.appendingPathComponent(normalizedRelativePath)
-            let parentURL = fileURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
-
-            guard !FileManager.default.fileExists(atPath: fileURL.path) else {
-                throw NSError(
-                    domain: "RoachNetDevWorkspace",
-                    code: 21,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "\(normalizedRelativePath) already exists. Pick another name."
-                    ]
-                )
-            }
-
-            try starterTemplate(for: fileURL, relativePath: normalizedRelativePath)
-                .write(to: fileURL, atomically: true, encoding: .utf8)
-
+            let fileURL = try makeFile(normalizedRelativePath)
             reloadWorkspace()
             try open(url: fileURL)
             importStatus = "Created \(normalizedRelativePath)."
@@ -978,6 +1006,24 @@ final class DevWorkspaceModel: ObservableObject {
             lastError = error.localizedDescription
             importStatus = "Couldn't create the file."
         }
+    }
+
+    func makeFile(_ normalizedRelativePath: String) throws -> URL {
+        let fileURL = try placeInsideProjects(normalizedRelativePath)
+        let parentURL = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+
+        guard !FileManager.default.fileExists(atPath: fileURL.path) else {
+            throw NSError(
+                domain: "RoachNetDevWorkspace",
+                code: 21,
+                userInfo: [NSLocalizedDescriptionKey: "\(normalizedRelativePath) already exists. Pick another name."]
+            )
+        }
+
+        try starterTemplate(for: fileURL, relativePath: normalizedRelativePath)
+            .write(to: fileURL, atomically: true, encoding: .utf8)
+        return fileURL
     }
 
     func createFolder() {
@@ -1007,19 +1053,7 @@ final class DevWorkspaceModel: ObservableObject {
         }
 
         do {
-            let folderURL = URL(fileURLWithPath: projectsRootPath).appendingPathComponent(
-                normalizedRelativePath, isDirectory: true)
-            guard !FileManager.default.fileExists(atPath: folderURL.path) else {
-                throw NSError(
-                    domain: "RoachNetDevWorkspace",
-                    code: 22,
-                    userInfo: [
-                        NSLocalizedDescriptionKey: "\(normalizedRelativePath) already exists. Pick another name."
-                    ]
-                )
-            }
-
-            try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+            _ = try makeFolder(normalizedRelativePath)
             reloadWorkspace()
             importStatus = "Created \(normalizedRelativePath)."
             lastError = nil
@@ -1029,6 +1063,75 @@ final class DevWorkspaceModel: ObservableObject {
         }
     }
 
+    func makeFolder(_ normalizedRelativePath: String) throws -> URL {
+        let folderURL = try placeInsideProjects(normalizedRelativePath)
+        guard !FileManager.default.fileExists(atPath: folderURL.path) else {
+            throw NSError(
+                domain: "RoachNetDevWorkspace",
+                code: 22,
+                userInfo: [NSLocalizedDescriptionKey: "\(normalizedRelativePath) already exists. Pick another name."]
+            )
+        }
+
+        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        return folderURL
+    }
+
+    func placeInsideProjects(_ relativePath: String) throws -> URL {
+        let root = URL(fileURLWithPath: projectsRootPath).resolvingSymlinksInPath().standardizedFileURL
+        var current = root
+        for component in relativePath.split(separator: "/").map(String.init) where !component.isEmpty {
+            current = current.appendingPathComponent(component)
+            guard (try? FileManager.default.destinationOfSymbolicLink(atPath: current.path)) != nil else { continue }
+            let target = current.resolvingSymlinksInPath().standardizedFileURL
+            guard FileManager.default.fileExists(atPath: target.path), Self.folder(root, holds: target) else {
+                throw NSError(
+                    domain: "RoachNetDevWorkspace",
+                    code: 23,
+                    userInfo: [NSLocalizedDescriptionKey: "\(relativePath) would be outside the projects folder."]
+                )
+            }
+            current = target
+        }
+        let suffix = String(current.path.dropFirst(root.path.count)).trimmingCharacters(
+            in: CharacterSet(charactersIn: "/"))
+        let projectsRootURL = URL(fileURLWithPath: projectsRootPath)
+        return suffix.isEmpty ? projectsRootURL : projectsRootURL.appendingPathComponent(suffix)
+    }
+
+    func fileInsideProjects(_ url: URL, relativePath: String, doing action: String) throws -> URL {
+        let root = URL(fileURLWithPath: projectsRootPath).resolvingSymlinksInPath().standardizedFileURL
+        let target = url.resolvingSymlinksInPath().standardizedFileURL
+        guard !projectsRootPath.isEmpty, Self.folder(root, holds: target) else {
+            throw NSError(
+                domain: "RoachNetDevWorkspace",
+                code: 24,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "\(relativePath) leads outside the projects folder, so Dev doesn't \(action) it."
+                ]
+            )
+        }
+        return target
+    }
+
+    static let utf8ByteOrderMark: [UInt8] = [0xEF, 0xBB, 0xBF]
+
+    static func readText(at url: URL, relativePath: String) throws -> (text: String, hasByteOrderMark: Bool) {
+        let data = try Data(contentsOf: url)
+        let hasByteOrderMark = data.starts(with: utf8ByteOrderMark)
+        guard
+            let text = String(data: hasByteOrderMark ? data.dropFirst(utf8ByteOrderMark.count) : data, encoding: .utf8)
+        else {
+            throw NSError(
+                domain: "RoachNetDevWorkspace",
+                code: 25,
+                userInfo: [NSLocalizedDescriptionKey: "\(relativePath) isn't UTF-8 text, so Dev can't open it."]
+            )
+        }
+        return (text, hasByteOrderMark)
+    }
+
     func open(node: DeveloperFileNode) throws {
         guard !node.isDirectory else { return }
         try open(url: node.url)
@@ -1036,11 +1139,18 @@ final class DevWorkspaceModel: ObservableObject {
 
     func open(url: URL) throws {
         let relativePath = relativePath(for: url)
-        let fileContents = try String(contentsOf: url, encoding: .utf8)
         let documentID = url.path
 
+        if let index = openDocuments.firstIndex(where: { $0.id == documentID }), openDocuments[index].isDirty {
+            activeDocumentID = documentID
+            return
+        }
+
+        let file = try Self.readText(
+            at: fileInsideProjects(url, relativePath: relativePath, doing: "open"), relativePath: relativePath)
         if let index = openDocuments.firstIndex(where: { $0.id == documentID }) {
-            openDocuments[index].text = fileContents
+            openDocuments[index].text = file.text
+            openDocuments[index].hasByteOrderMark = file.hasByteOrderMark
             activeDocumentID = documentID
             return
         }
@@ -1050,8 +1160,9 @@ final class DevWorkspaceModel: ObservableObject {
                 id: documentID,
                 url: url,
                 relativePath: relativePath,
-                text: fileContents,
-                isDirty: false
+                text: file.text,
+                isDirty: false,
+                hasByteOrderMark: file.hasByteOrderMark
             )
         )
         activeDocumentID = documentID
@@ -1063,7 +1174,13 @@ final class DevWorkspaceModel: ObservableObject {
         }
 
         do {
-            try openDocuments[index].text.write(to: openDocuments[index].url, atomically: true, encoding: .utf8)
+            let fileURL = try fileInsideProjects(
+                openDocuments[index].url, relativePath: openDocuments[index].relativePath, doing: "save")
+            var data = Data(openDocuments[index].text.utf8)
+            if openDocuments[index].hasByteOrderMark {
+                data.insert(contentsOf: Self.utf8ByteOrderMark, at: 0)
+            }
+            try data.write(to: fileURL, options: .atomic)
             openDocuments[index].isDirty = false
             importStatus = "Saved \(openDocuments[index].relativePath)."
             lastError = nil
@@ -1088,6 +1205,9 @@ final class DevWorkspaceModel: ObservableObject {
     }
 
     func closeDocument(id: String) {
+        if let document = openDocuments.first(where: { $0.id == id }), document.isDirty, !confirmDiscard(document) {
+            return
+        }
         openDocuments.removeAll { $0.id == id }
         if activeDocumentID == id {
             activeDocumentID = openDocuments.first?.id
@@ -1336,60 +1456,26 @@ final class DevWorkspaceModel: ObservableObject {
         let activeMode = assistantMode
 
         let memoryMatches = roachBrainSuggestedMatches
-        let memoryContextBlock = RoachBrainStore.contextBlock(for: memoryMatches)
-        let wikiContextBlock = RoachBrainWikiStore.contextBlock(
-            storagePath: storagePath, query: prompt, matches: memoryMatches)
-        let operatorProtocolBlock = RoachBrainWikiStore.operatorProtocolBlock()
-        let researchProtocolBlock = RoachBrainWikiStore.researchProtocolBlock()
-        let appContextBlock = workspaceModel.permissionedRoachClawContextBlock()
-
-        let fileContext =
-            activeDocument.map { document in
-                """
-                Current file: \(document.relativePath)
-
-                ```text
-                \(document.text.prefix(assistantFileContextLimit))
-                ```
-                """
-            } ?? "No file is open right now."
-
-        let composedPrompt = """
-            You are assisting inside RoachNet Dev Studio.
-
-            Current assist mode: \(assistantMode.rawValue)
-            Mode contract:
-            \(assistantMode.instruction)
-
-            \(memoryContextBlock.isEmpty ? "" : """
-            \(memoryContextBlock)
-
-            Use the RoachBrain notes only if they help this request stay concrete.
-            """)
-
-            \(wikiContextBlock.isEmpty ? "" : """
-            \(wikiContextBlock)
-
-            Read the compiled wiki as durable local context, not as unquestioned truth.
-            """)
-
-            \(operatorProtocolBlock)
-
-            \(researchProtocolBlock)
-
-            \(appContextBlock.isEmpty ? "" : """
-            \(appContextBlock)
-
-            Use the explicit RoachNet context only when it materially improves the answer.
-            """)
-
-            \(fileContext)
-
-            Request:
-            \(prompt)
-
-            Keep the answer concrete, implementation-ready, and shaped to the current assist mode.
-            """
+        let openFile = activeDocument.map {
+            DeveloperAssistOpenFile(path: $0.relativePath, text: String($0.text.prefix(assistantFileContextLimit)))
+        }
+        let storagePath = self.storagePath
+        let memoriesFor = { (audience: DeveloperAssistAudience) -> [RoachBrainMatch] in
+            RoachBrainStore.matches(
+                memoryMatches, forHostedModel: audience.isHosted, isHostedModel: { workspaceModel.isHostedModel($0) })
+        }
+        let compose = { (audience: DeveloperAssistAudience) -> String? in
+            let memories = memoriesFor(audience)
+            return DeveloperAssistPrompt.assist(
+                mode: activeMode,
+                memoryBlock: RoachBrainStore.contextBlock(for: memories),
+                wikiBlock: RoachBrainWikiStore.contextBlock(
+                    storagePath: storagePath, query: prompt, matches: memories, onlyMatchedPages: audience.isHosted),
+                openFile: openFile,
+                request: prompt,
+                audience: audience
+            )
+        }
 
         aiIsRunning = true
         aiResponse = ""
@@ -1397,14 +1483,14 @@ final class DevWorkspaceModel: ObservableObject {
         lastError = nil
 
         do {
-            aiResponse = try await workspaceModel.requestDeveloperAssist(prompt: composedPrompt)
-            try? RoachBrainStore.markAccessed(memoryIDs: memoryMatches.map(\.id), storagePath: storagePath)
-            rememberAssistantExchange(prompt: prompt, response: aiResponse)
-            recordAssistantTurn(prompt: prompt, response: aiResponse, mode: activeMode)
-            importStatus =
-                memoryMatches.isEmpty
-                ? "RoachClaw replied."
-                : "RoachClaw replied, using RoachBrain memories as context."
+            let reply = try await workspaceModel.requestDeveloperAssist(compose: compose)
+            aiResponse = reply.text
+            let usedMemories = memoriesFor(reply.audience)
+            try? RoachBrainStore.markAccessed(memoryIDs: usedMemories.map(\.id), storagePath: storagePath)
+            rememberAssistantExchange(prompt: prompt, reply: reply)
+            recordAssistantTurn(prompt: prompt, response: reply.text, mode: activeMode)
+            importStatus = DeveloperAssistPrompt.status(
+                for: reply, hadOpenFile: openFile != nil, usedMemories: !usedMemories.isEmpty)
         } catch {
             let presentation = developerAssistFailurePresentation(
                 for: error, automatic: false, workspaceModel: workspaceModel)
@@ -1466,51 +1552,27 @@ final class DevWorkspaceModel: ObservableObject {
         let tailWindow = String(activeDocument.text.suffix(inlineTailContextLimit))
         let openingWindow = String(activeDocument.text.prefix(inlineOpeningContextLimit))
         let memoryMatches = roachBrainSuggestedMatches.prefix(2).map { $0 }
-        let memoryContextBlock = RoachBrainStore.contextBlock(for: memoryMatches)
-        let wikiContextBlock = RoachBrainWikiStore.contextBlock(
-            storagePath: storagePath, query: tailWindow, matches: memoryMatches)
         let inlinePromptDirective = self.inlinePromptDirective
-
-        let prompt = """
-            You are generating an inline completion inside RoachNet Dev Studio.
-
-            Return only the code or text that should be inserted directly into the open editor.
-            Do not explain anything.
-            Do not use markdown fences.
-            Keep the completion compact and faithful to the file's existing style.
-            \(inlinePromptDirective == nil
-            ? "If the file looks complete, return one short next-step comment using the file's own comment style."
-            : "An explicit inline prompt directive was written at the end of the file. Answer that directive and assume the directive line itself will be replaced by your returned code or text.")
-
-            File: \(activeDocument.relativePath)
-            Language: \(activeDocumentLanguage)
-            Project: \(currentProjectName)
-
-            \(inlinePromptDirective.map { """
-            Inline prompt directive:
-            \($0.instruction)
-            """ } ?? "")
-
-            \(memoryContextBlock.isEmpty ? "" : """
-            Local memory:
-            \(memoryContextBlock)
-            """)
-
-            \(wikiContextBlock.isEmpty ? "" : """
-            Compiled RoachBrain wiki:
-            \(wikiContextBlock)
-            """)
-
-            Buffer opening:
-            ```text
-            \(openingWindow)
-            ```
-
-            Buffer tail:
-            ```text
-            \(tailWindow)
-            ```
-            """
+        let storagePath = self.storagePath
+        let path = activeDocument.relativePath
+        let language = activeDocumentLanguage
+        let project = currentProjectName
+        let compose = { (audience: DeveloperAssistAudience) -> String? in
+            let memories = RoachBrainStore.matches(
+                memoryMatches, forHostedModel: audience.isHosted, isHostedModel: { workspaceModel.isHostedModel($0) })
+            return DeveloperAssistPrompt.inline(
+                path: path,
+                language: language,
+                project: project,
+                directive: inlinePromptDirective?.instruction,
+                memoryBlock: RoachBrainStore.contextBlock(for: memories),
+                wikiBlock: RoachBrainWikiStore.contextBlock(
+                    storagePath: storagePath, query: tailWindow, matches: memories, onlyMatchedPages: audience.isHosted),
+                opening: openingWindow,
+                tail: tailWindow,
+                audience: audience
+            )
+        }
 
         inlineCompletionIsLoading = true
         inlineCompletionStatus =
@@ -1524,7 +1586,7 @@ final class DevWorkspaceModel: ObservableObject {
         lastError = nil
 
         do {
-            let response = try await workspaceModel.requestDeveloperAssist(prompt: prompt)
+            let response = try await workspaceModel.requestDeveloperAssist(compose: compose).text
             let cleaned = DeveloperInlineAssistSupport.cleanedCompletion(from: response)
             inlineCompletion = cleaned
             inlineCompletionStatus =
@@ -1533,6 +1595,10 @@ final class DevWorkspaceModel: ObservableObject {
                 : (inlinePromptDirective == nil
                     ? "RoachClaw's next lines are ready at the end of the file."
                     : "RoachClaw's answer to the inline prompt is ready in the editor.")
+        } catch is DeveloperAssistOpenFileWithheld {
+            inlineCompletion = ""
+            inlineCompletionStatus =
+                "Inline assist reads the open file, so it waits for a model on this Mac. Settings › RoachClaw can let cloud models have it."
         } catch {
             let presentation = developerAssistFailurePresentation(
                 for: error, automatic: automatic, workspaceModel: workspaceModel)
@@ -1559,7 +1625,10 @@ final class DevWorkspaceModel: ObservableObject {
             into: existing,
             fileExtension: openDocuments[index].url.pathExtension
         )
-        openDocuments[index].text = updated.hasSuffix("\n") ? updated : updated + "\n"
+        openDocuments[index].text =
+            DeveloperInlineAssistSupport.endsWithLineEnd(updated)
+            ? updated
+            : updated + DeveloperInlineAssistSupport.lineEnding(of: existing)
         openDocuments[index].isDirty = true
         inlineCompletion = ""
         inlineCompletionStatus =
@@ -1579,10 +1648,14 @@ final class DevWorkspaceModel: ObservableObject {
         }
 
         let extensionName = openDocuments[index].url.pathExtension.lowercased()
-        let responseBlock = formattedAssistantInsertion(aiResponse, fileExtension: extensionName)
         let existing = openDocuments[index].text
-        let separator = existing.hasSuffix("\n") ? "\n" : "\n\n"
-        openDocuments[index].text += separator + responseBlock + "\n"
+        let lineEnd = DeveloperInlineAssistSupport.lineEnding(of: existing)
+        let responseBlock = formattedAssistantInsertion(aiResponse, fileExtension: extensionName, lineEnd: lineEnd)
+        let separator =
+            existing.isEmpty
+            ? ""
+            : (DeveloperInlineAssistSupport.endsWithLineEnd(existing) ? lineEnd : lineEnd + lineEnd)
+        openDocuments[index].text = existing + separator + responseBlock + lineEnd
         openDocuments[index].isDirty = true
         importStatus = "Inserted the RoachClaw response into \(openDocuments[index].relativePath)."
         lastError = nil
@@ -1620,22 +1693,29 @@ final class DevWorkspaceModel: ObservableObject {
             terminalReportedWorkingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? currentWorkingDirectory()
             : terminalReportedWorkingDirectory
-        let directoryURL = URL(fileURLWithPath: resolvedPath)
-        let projectsRootURL = URL(fileURLWithPath: projectsRootPath)
+        return displayName(forDirectory: resolvedPath)
+    }
 
-        if directoryURL.path == projectsRootURL.path {
+    func movingShellStatus(to path: String) -> String {
+        "Moving shell to \(displayName(forDirectory: path))."
+    }
+
+    func displayName(forDirectory resolvedPath: String) -> String {
+        let path = URL(fileURLWithPath: resolvedPath).standardizedFileURL.path
+        let root = URL(fileURLWithPath: projectsRootPath).standardizedFileURL.path
+
+        if path == root {
             return currentProjectName == "Workspace" ? "workspace" : currentProjectName
         }
 
-        if directoryURL.path.hasPrefix(projectsRootURL.path) {
-            let relative = directoryURL.path.replacingOccurrences(of: projectsRootURL.path, with: "")
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if path.hasPrefix(root + "/") {
+            let relative = String(path.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if !relative.isEmpty {
                 return relative
             }
         }
 
-        let fallback = directoryURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = URL(fileURLWithPath: path).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
         return fallback.isEmpty ? "workspace" : fallback
     }
 
@@ -1813,16 +1893,17 @@ final class DevWorkspaceModel: ObservableObject {
         do {
             try terminalSession?.send(move)
             terminalAwaitingPrompt = true
-            terminalStatus = "Moving shell to \(displayWorkingDirectory())."
+            terminalStatus = movingShellStatus(to: trimmed)
         } catch {
             lastError = error.localizedDescription
             terminalStatus = "Couldn't move the shell to that folder."
         }
     }
 
-    private func appendTerminalOutput(_ chunk: String) {
-        let combined = terminalOutput + chunk
-        terminalOutput = String(combined.suffix(40_000))
+    func appendTerminalOutput(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        let separator = terminalOutput.isEmpty || terminalOutput.hasSuffix("\n") || chunk.hasPrefix("\n") ? "" : "\n"
+        terminalOutput = String((terminalOutput + separator + chunk).suffix(40_000))
     }
 
     private func developerAssistFailurePresentation(
@@ -1852,22 +1933,16 @@ final class DevWorkspaceModel: ObservableObject {
         ]
     }
 
-    private func rememberAssistantExchange(prompt: String, response: String) {
+    private func rememberAssistantExchange(prompt: String, reply: DeveloperAssistReply) {
         guard !storagePath.isEmpty else { return }
 
         do {
-            _ = try RoachBrainStore.capture(
+            try DeveloperAssistMemory.remember(
                 storagePath: storagePath,
                 title: roachBrainMemoryTitle(from: prompt),
-                body: """
-                    Request:
-                    \(prompt)
-
-                    Response:
-                    \(response)
-                    """,
-                source: "Dev Studio Assist",
-                tags: roachBrainContextTags + ["dev-assist"]
+                request: prompt,
+                reply: reply,
+                tags: roachBrainContextTags
             )
             loadRoachBrain(storagePath: storagePath)
         } catch {
@@ -1906,9 +1981,9 @@ final class DevWorkspaceModel: ObservableObject {
         return compact.count > 56 ? String(compact.prefix(53)) + "..." : compact
     }
 
-    private func formattedAssistantInsertion(_ response: String, fileExtension: String) -> String {
+    private func formattedAssistantInsertion(_ response: String, fileExtension: String, lineEnd: String) -> String {
         let trimmed = response.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lines = trimmed.components(separatedBy: .newlines)
+        let text = DeveloperInlineAssistSupport.withLineEnds(lineEnd, in: trimmed)
 
         let prefix: String
         switch fileExtension {
@@ -1917,26 +1992,19 @@ final class DevWorkspaceModel: ObservableObject {
         case "py", "sh", "zsh", "rb":
             prefix = "# "
         case "html":
-            return """
-                <!-- RoachClaw assist
-                \(trimmed)
-                -->
-                """
+            return ["<!-- RoachClaw assist", text, "-->"].joined(separator: lineEnd)
         case "css":
-            return """
-                /* RoachClaw assist
-                \(trimmed)
-                */
-                """
+            return ["/* RoachClaw assist", text, "*/"].joined(separator: lineEnd)
         default:
             prefix = ""
         }
 
         if prefix.isEmpty {
-            return trimmed
+            return text
         }
 
-        return ([prefix + "RoachClaw assist"] + lines.map { prefix + $0 }).joined(separator: "\n")
+        let lines = Self.lines(in: trimmed)
+        return ([prefix + "RoachClaw assist"] + lines.map { prefix + String($0) }).joined(separator: lineEnd)
     }
 
     private func seedWorkspaceIfNeeded() throws {
@@ -2020,7 +2088,7 @@ final class DevWorkspaceModel: ObservableObject {
         return url.path.replacingOccurrences(of: root.path + "/", with: "")
     }
 
-    private func preferredNewFileRelativePath() -> String {
+    func preferredNewFileRelativePath() -> String {
         let currentDirectory = currentRelativeDirectory()
         if !currentDirectory.isEmpty {
             return "\(currentDirectory)/notes.md"
@@ -2493,7 +2561,7 @@ struct DevWorkspaceView: View {
                     }
                 }
 
-                if devModel.importStatus != "Dev desk ready." {
+                if devModel.showsStatus {
                     Text(devModel.importStatus)
                         .font(.roach(size: 11, weight: .medium))
                         .foregroundStyle(RoachPalette.muted)

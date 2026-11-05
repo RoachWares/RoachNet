@@ -29,6 +29,10 @@ struct OrgRunResult {
     var costStatus: String = "reported"
     var billingType: String = "local"
     var sessionState: JSON?
+    var checkedOutput = false
+    var adapterVersion: String?
+    var unrecognizedEvents: [String: Int] = [:]
+    var adapterNotice: String?
 
     static func failure(_ message: String, code: String) -> OrgRunResult {
         var result = OrgRunResult()
@@ -394,6 +398,10 @@ final class OrgEngine {
             run.usage = result.usage
             run.costCents = result.costCents
             run.sessionIdAfter = result.sessionState?["sessionId"].stringValue ?? run.sessionIdBefore
+            if result.checkedOutput {
+                run.adapterVersion = result.adapterVersion
+                run.unrecognizedEvents = result.unrecognizedEvents
+            }
             company.runs[runIndex] = run
             agentId = run.agentId
             if let usage = result.usage, usage.inputTokens.orgAdding(usage.outputTokens) > 0 || result.costCents > 0 {
@@ -418,6 +426,7 @@ final class OrgEngine {
                     result.status == "failed" || result.status == "timed_out" ? result.error : nil
                 company.agents[agentIndex].lastHeartbeatAt = stamp
                 if let session = result.sessionState { company.agents[agentIndex].sessionState = session }
+                if result.checkedOutput { company.agents[agentIndex].adapterNotice = result.adapterNotice }
             }
             if let issueId = run.issueId, let issueIndex = company.issues.firstIndex(where: { $0.id == issueId }) {
                 if company.issues[issueIndex].executionRunId == runId {

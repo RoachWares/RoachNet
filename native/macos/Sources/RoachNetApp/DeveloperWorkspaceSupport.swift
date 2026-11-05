@@ -200,35 +200,59 @@ enum DeveloperInlineAssistSupport {
     {
         let cleaned = completion.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return text }
-        guard let directive = promptDirective(in: text, fileExtension: fileExtension) else {
-            let separator = text.hasSuffix("\n") ? "" : "\n"
-            return text + separator + cleaned
-        }
-
-        var lines =
-            text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
+        let lineEnd = lineEnding(of: text)
+        let completionLines = lineRanges(in: cleaned).map { cleaned[$0] }
 
         guard
-            let targetIndex = lines.lastIndex(where: {
-                $0.trimmingCharacters(in: .whitespacesAndNewlines) == directive.rawLine
+            let directive = promptDirective(in: text, fileExtension: fileExtension),
+            let target = lineRanges(in: text).last(where: {
+                text[$0].trimmingCharacters(in: .whitespacesAndNewlines) == directive.rawLine
             })
         else {
-            let separator = text.hasSuffix("\n") ? "" : "\n"
-            return text + separator + cleaned
+            let separator = text.isEmpty || endsWithLineEnd(text) ? "" : lineEnd
+            return text + separator + completionLines.joined(separator: lineEnd)
         }
 
-        let indentation = String(lines[targetIndex].prefix { $0 == " " || $0 == "\t" })
-        let adjustedCompletionLines = cleaned.components(separatedBy: "\n").map { line -> String in
-            guard !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
-            return indentation + line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let indentation = String(text[target].prefix { $0 == " " || $0 == "\t" })
+        let replacement = completionLines.map { line -> String in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "" : indentation + trimmed
         }
+        var updated = text
+        updated.replaceSubrange(target, with: replacement.joined(separator: lineEnd))
+        return updated
+    }
 
-        lines.remove(at: targetIndex)
-        lines.insert(contentsOf: adjustedCompletionLines, at: targetIndex)
-        return lines.joined(separator: "\n")
+    static func lineEnding(of text: String) -> String {
+        text.first(where: isLineEnd).map(String.init) ?? "\n"
+    }
+
+    static func endsWithLineEnd(_ text: String) -> Bool {
+        text.last.map(isLineEnd) ?? false
+    }
+
+    static func withLineEnds(_ lineEnd: String, in text: String) -> String {
+        lineRanges(in: text).map { text[$0] }.joined(separator: lineEnd)
+    }
+
+    private static func lineRanges(in text: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var lineStart = text.startIndex
+        var index = text.startIndex
+        while index < text.endIndex {
+            let next = text.index(after: index)
+            if isLineEnd(text[index]) {
+                ranges.append(lineStart..<index)
+                lineStart = next
+            }
+            index = next
+        }
+        ranges.append(lineStart..<text.endIndex)
+        return ranges
+    }
+
+    private static func isLineEnd(_ character: Character) -> Bool {
+        character == "\r\n" || character == "\n" || character == "\r"
     }
 
     static func failurePresentation(

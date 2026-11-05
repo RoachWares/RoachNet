@@ -1710,6 +1710,20 @@ extension NativeRuntime {
         return ["ok": true, "reason": "ok"]
     }
 
+    func peerDownloadRefusal(_ payload: JSON) -> String? {
+        for key in ["url", "mirrorUrl", "sourceUrl"] where payload[key].truthy {
+            let verdict = checkRoachClawOutboundUrl(payload[key], blockPrivate: true)
+            if !verdict["ok"].truthy {
+                return "Paired devices can only queue downloads from public hosts (\(verdict["reason"].jsString))."
+            }
+            let address = payload[key].jsString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if WebURL(address)?.scheme != "https" {
+                return "Paired devices can only queue downloads over https (\(WebURL.display(address)) isn't)."
+            }
+        }
+        return nil
+    }
+
     func classifyRoachClawOutboundAddress(_ address: String, blockPrivate: Bool) -> String? {
         OutboundAddress.refusal(address, blockPrivate: blockPrivate)
     }

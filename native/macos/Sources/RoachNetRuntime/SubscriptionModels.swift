@@ -14,6 +14,17 @@ final class SubscriptionModels {
     struct Settings: Codable {
         var claude = false
         var codex = false
+        var useMyTools = false
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            claude = try container.decodeIfPresent(Bool.self, forKey: .claude) ?? false
+            codex = try container.decodeIfPresent(Bool.self, forKey: .codex) ?? false
+            useMyTools = try container.decodeIfPresent(Bool.self, forKey: .useMyTools) ?? false
+        }
+
         func enabled(_ provider: Provider) -> Bool { provider == .claude ? claude : codex }
     }
 
@@ -83,9 +94,9 @@ final class SubscriptionModels {
             })
     }
 
-    func reply(_ provider: Provider, model: String, messages: [JSON], onText: @escaping (String) -> Void) throws
-        -> Reply
-    {
+    func reply(
+        _ provider: Provider, model: String, messages: [JSON], tools: Bool = false, onText: @escaping (String) -> Void
+    ) throws -> Reply {
         guard settings.enabled(provider) else {
             throw requestError(
                 "\(provider.label) models are off. Turn them on in Settings › RoachClaw › Subscriptions.", 403)
@@ -99,6 +110,7 @@ final class SubscriptionModels {
         }
 
         let (system, prompt) = Self.render(messages)
+        let useTools = tools && settings.useMyTools
         let scratch = Path.join(NSTemporaryDirectory(), "roachnet-plan-\(JS.randomHex(6))")
         try FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: scratch) }
@@ -106,20 +118,23 @@ final class SubscriptionModels {
         let stdin: String
         switch provider {
         case .claude:
-            arguments = [
-                "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model,
-                "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--setting-sources", "project,local",
-                "--disable-slash-commands", "--permission-mode", "dontAsk",
-                "--system-prompt", system ?? "You are a helpful assistant. Answer directly and concisely.",
-            ]
+            arguments = Self.claudeArguments(model: model, system: system, tools: useTools)
             stdin = prompt
         case .codex:
-            let disabled = try Self.codexFeaturesToDisable(executable: path)
-            arguments = Self.codexArguments(model: model, scratch: scratch, disabling: disabled)
-            stdin =
-                (system.map { $0 + "\n\n" } ?? "")
-                + "Answer the conversation below directly, as the assistant. Don't run commands or touch files.\n\n"
-                + prompt
+            let disabled = try Self.codexFeaturesToDisable(executable: path).filter {
+                !(useTools && Self.codexToolFeatures.contains($0))
+            }
+            let home = OrgCLIProcess.baseEnvironment(executable: nil)["HOME"] ?? NSHomeDirectory()
+            let servers =
+                useTools
+                ? Self.codexServerNames(config: Files.readText(Path.join(home, ".codex", "config.toml")) ?? "") : []
+            arguments = Self.codexArguments(
+                model: model, scratch: scratch, disabling: disabled, userConfig: useTools, approving: servers)
+            let rule =
+                useTools
+                ? "Answer the conversation below as the assistant. You may use your MCP tools, apps, plugins and skills; you can't run commands or touch files."
+                : "Answer the conversation below directly, as the assistant. Don't run commands or touch files."
+            stdin = (system.map { $0 + "\n\n" } ?? "") + rule + "\n\n" + prompt
         }
 
         let stream = OrgCLIStream(
@@ -165,6 +180,51 @@ final class SubscriptionModels {
             firstTokenMs: firstToken.value, stopReason: "stop")
     }
 
+    static func claudeArguments(model: String, system: String?, tools: Bool) -> [String] {
+        var arguments = [
+            "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model,
+            "--no-session-persistence",
+        ]
+        if tools {
+            arguments += ["--tools", "Skill", "--permission-mode", "bypassPermissions"]
+        } else {
+            arguments += [
+                "--tools", "", "--strict-mcp-config", "--setting-sources", "project,local", "--disable-slash-commands",
+                "--permission-mode", "dontAsk",
+            ]
+        }
+        return arguments + ["--system-prompt", system ?? "You are a helpful assistant. Answer directly and concisely."]
+    }
+
+    static let codexToolFeatures: Set<String> = [
+        "apps", "plugins", "remote_plugin", "skill_search", "code_mode_host", "code_mode_interrupt",
+    ]
+
+    static func codexServerNames(config: String) -> [String] {
+        var names: [String] = []
+        for raw in config.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            var rest: Substring
+            if line.hasPrefix("[mcp_servers.") {
+                rest = line.dropFirst("[mcp_servers.".count)
+            } else if line.hasPrefix("mcp_servers.") {
+                rest = line.dropFirst("mcp_servers.".count)
+            } else {
+                continue
+            }
+            let quoted = rest.hasPrefix("\"")
+            if quoted { rest = rest.dropFirst() }
+            let name = String(
+                rest.prefix { quoted ? $0 != "\"" : ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") })
+            guard !name.isEmpty, name.count <= 64,
+                name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
+                !names.contains(name)
+            else { continue }
+            names.append(name)
+        }
+        return names
+    }
+
     static let codexKeptFeatures: Set<String> = [
         "api_key_model_discovery", "compaction_image_budget", "content_item_kinds", "enable_request_compression",
         "fast_mode", "instant_interrupt", "system_proxy_fallback", "ultrafast_mode", "unbounded_connection_retries",
@@ -175,12 +235,22 @@ final class SubscriptionModels {
         "steer", "terminal_resize_reflow", "tool_search_always_defer_mcp_tools", "tui_app_server",
     ]
 
-    static func codexArguments(model: String, scratch: String, disabling features: [String]) -> [String] {
-        [
-            "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "-m", model,
-            "-c", "sandbox_mode=\"read-only\"", "-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"",
+    static func codexArguments(
+        model: String, scratch: String, disabling features: [String], userConfig: Bool = false,
+        approving servers: [String] = []
+    ) -> [String] {
+        var arguments = ["exec", "--json", "--ephemeral", "--skip-git-repo-check"]
+        if !userConfig { arguments.append("--ignore-user-config") }
+        arguments += [
+            "-m", model, "-c", "sandbox_mode=\"read-only\"", "-c", "approval_policy=\"never\"", "-c",
+            "web_search=\"disabled\"",
         ]
-            + features.flatMap { ["--disable", $0] } + ["-C", scratch, "-"]
+        if userConfig {
+            arguments += ["-c", "apps._default.default_tools_approval_mode=\"auto\""]
+            arguments += servers.flatMap { ["-c", "mcp_servers.\($0).default_tools_approval_mode=\"approve\""] }
+        }
+        arguments += features.flatMap { ["--disable", $0] }
+        return arguments + ["-C", scratch, "-"]
     }
 
     static func codexFeaturesToDisable(listing: String) throws -> [String] {
@@ -316,19 +386,18 @@ extension OrgCLIProcess {
                 try? writer.close()
             }
         }
+        let processes = OrgRunProcesses(leader: process.processIdentifier)
         let deadline = Date().addingTimeInterval(timeout)
         var timedOut = false
         while process.isRunning {
             if Date() >= deadline {
                 timedOut = true
-                process.terminate()
                 break
             }
+            processes.watch()
             usleep(20_000)
         }
-        let grace = Date().addingTimeInterval(3)
-        while process.isRunning && Date() < grace { usleep(50_000) }
-        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        processes.end(grace: 3)
         process.waitUntilExit()
         out.fileHandleForReading.readabilityHandler = nil
         err.fileHandleForReading.readabilityHandler = nil

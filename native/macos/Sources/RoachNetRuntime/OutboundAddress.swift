@@ -98,11 +98,15 @@ enum OutboundAddress {
         return kind(of: bytes) == .local
     }
 
-    static func redirectRefusal(from origin: URL?, to target: URL?, resolve: (String) -> [String]? = DNS.addresses)
-        -> String?
-    {
+    static func redirectRefusal(
+        from origin: URL?, to target: URL?, resolve: (String) -> [String]? = DNS.addresses,
+        httpsOnly: Bool = false
+    ) -> String? {
         guard let target, let scheme = target.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             return "an address that isn't http or https"
+        }
+        if httpsOnly && scheme != "https" {
+            return "\(target.host ?? "an address") over plain http, and it goes over https only"
         }
         if let host = origin?.host, namesLocalNetwork(host) { return nil }
         guard let host = target.host, !host.isEmpty else { return "an address with no host" }
@@ -115,12 +119,20 @@ enum OutboundAddress {
 final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let shared = RedirectGuard()
 
+    static let httpsOnlyMark = "roachnet.https-only"
+
+    static func markHttpsOnly(_ task: URLSessionTask) {
+        task.taskDescription = httpsOnlyMark
+    }
+
     @discardableResult
     static func decide(
-        _ task: URLSessionTask, _ response: HTTPURLResponse, _ request: URLRequest,
+        _ task: URLSessionTask, _ response: HTTPURLResponse, _ request: URLRequest, httpsOnly: Bool = false,
         _ completionHandler: @escaping (URLRequest?) -> Void
     ) -> String? {
-        if let reason = OutboundAddress.redirectRefusal(from: response.url ?? task.currentRequest?.url, to: request.url)
+        let staysOnHttps = httpsOnly || task.taskDescription == httpsOnlyMark
+        if let reason = OutboundAddress.redirectRefusal(
+            from: response.url ?? task.currentRequest?.url, to: request.url, httpsOnly: staysOnHttps)
         {
             RuntimeLog.write("redirect not followed: \(reason)")
             completionHandler(nil)

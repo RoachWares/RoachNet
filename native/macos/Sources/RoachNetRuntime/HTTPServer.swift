@@ -100,17 +100,26 @@ public final class LoopbackHTTPServer {
     private let host: String
     private let requestedPort: UInt16
     private let maxBodyBytes: Int
+    private let maxConnections: Int?
+    private let requestDeadline: TimeInterval?
     private let handler: Handler
     private var socketFD: Int32 = -1
     private var running = false
     private let acceptQueue = DispatchQueue(label: "org.roachnet.runtime.accept")
     private let workQueue = DispatchQueue(label: "org.roachnet.runtime.work", attributes: .concurrent)
+    private let servingLock = NSLock()
+    private var serving = 0
     public private(set) var port: UInt16 = 0
 
-    public init(host: String, port: UInt16, maxBodyBytes: Int, handler: @escaping Handler) {
+    public init(
+        host: String, port: UInt16, maxBodyBytes: Int, maxConnections: Int? = nil, requestDeadline: TimeInterval? = nil,
+        handler: @escaping Handler
+    ) {
         self.host = host
         self.requestedPort = port
         self.maxBodyBytes = maxBodyBytes
+        self.maxConnections = maxConnections
+        self.requestDeadline = requestDeadline
         self.handler = handler
     }
 
@@ -208,8 +217,31 @@ public final class LoopbackHTTPServer {
                 continue
             }
             let remote = LoopbackHTTPServer.describe(address)
-            workQueue.async { [weak self] in self?.serve(client, remote: remote) }
+            guard admit() else {
+                close(client)
+                continue
+            }
+            workQueue.async { [weak self] in
+                self?.serve(client, remote: remote)
+                self?.release()
+            }
         }
+    }
+
+    private func admit() -> Bool {
+        guard let maxConnections else { return true }
+        servingLock.lock()
+        defer { servingLock.unlock() }
+        guard serving < maxConnections else { return false }
+        serving += 1
+        return true
+    }
+
+    private func release() {
+        guard maxConnections != nil else { return }
+        servingLock.lock()
+        defer { servingLock.unlock() }
+        serving -= 1
     }
 
     private static func describe(_ storage: sockaddr_storage) -> String {
@@ -241,7 +273,7 @@ public final class LoopbackHTTPServer {
         var timeout = timeval(tv_sec: 30, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
-        let connection = SocketReader(fd: fd)
+        let connection = SocketReader(fd: fd, deadline: requestDeadline.map { Date().addingTimeInterval($0) })
         defer {
             shutdown(fd, Int32(SHUT_WR))
             var drainTimeout = timeval(tv_sec: 0, tv_usec: 200_000)
@@ -357,8 +389,10 @@ public final class LoopbackHTTPServer {
         case 401: return "Unauthorized"
         case 403: return "Forbidden"
         case 404: return "Not Found"
+        case 405: return "Method Not Allowed"
         case 409: return "Conflict"
         case 413: return "Payload Too Large"
+        case 429: return "Too Many Requests"
         case 500: return "Internal Server Error"
         case 502: return "Bad Gateway"
         default: return "Status"
@@ -368,13 +402,25 @@ public final class LoopbackHTTPServer {
 
 final class SocketReader {
     private let fd: Int32
+    private let deadline: Date?
     private var buffer: [UInt8] = []
 
-    init(fd: Int32) { self.fd = fd }
+    init(fd: Int32, deadline: Date? = nil) {
+        self.fd = fd
+        self.deadline = deadline
+    }
 
     private func fill() -> Bool {
         var chunk = [UInt8](repeating: 0, count: 65_536)
         while true {
+            if let deadline {
+                let left = deadline.timeIntervalSinceNow
+                guard left > 0 else { return false }
+                var wait = timeval()
+                wait.tv_sec = .init(Int(left))
+                wait.tv_usec = .init(max(1, Int((left - left.rounded(.down)) * 1_000_000)))
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+            }
             let count = recv(fd, &chunk, chunk.count, 0)
             if count > 0 {
                 buffer.append(contentsOf: chunk[0..<count])

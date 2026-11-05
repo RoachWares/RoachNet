@@ -518,6 +518,64 @@ struct RoachNetSettingsView: View {
                         }
                     }
 
+                    Toggle(
+                        isOn: Binding(
+                            get: { model.roachClawContextPermissions.cloud },
+                            set: { model.setRoachClawContextForCloudModels($0) }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Cloud models too", systemImage: "cloud")
+                                .font(.roach(size: 13, weight: .semibold))
+                                .foregroundStyle(RoachPalette.text)
+                            Text(
+                                "Off: only local models get this context. On: cloud models get the names and counts of what's allowed above, never a file's contents."
+                            )
+                            .font(.roach(size: 11, weight: .medium))
+                            .foregroundStyle(RoachPalette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: RoachMetrics.radius(16), style: .continuous)
+                            .fill(RoachPalette.panelRaised.opacity(0.54))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: RoachMetrics.radius(16), style: .continuous)
+                            .stroke(RoachPalette.border, lineWidth: RoachMetrics.line(1))
+                    )
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { model.roachClawContextPermissions.devOpenFile },
+                            set: { model.setDevOpenFileForCloudModels($0) }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Dev's open file too", systemImage: "doc.text")
+                                .font(.roach(size: 13, weight: .semibold))
+                                .foregroundStyle(RoachPalette.text)
+                            Text(
+                                "Off: Dev's open file goes to models on this Mac only, and a cloud model answers Dev without it. On: cloud models get the file open in Dev when they answer there."
+                            )
+                            .font(.roach(size: 11, weight: .medium))
+                            .foregroundStyle(RoachPalette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: RoachMetrics.radius(16), style: .continuous)
+                            .fill(RoachPalette.panelRaised.opacity(0.54))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: RoachMetrics.radius(16), style: .continuous)
+                            .stroke(RoachPalette.border, lineWidth: RoachMetrics.line(1))
+                    )
+
                     HStack(spacing: 10) {
                         Button("Allow all") {
                             model.setAllRoachClawContext(enabled: true)
@@ -563,10 +621,12 @@ struct RoachNetSettingsView: View {
                         ),
                         placeholder: "https://cdn.emulatorjs.org/stable/data/"
                     )
-                    Text("EmulatorJS loads from its CDN first. Set a local data folder to play ROMs offline.")
-                        .font(.roach(size: 12, weight: .medium))
-                        .foregroundStyle(RoachPalette.muted)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(
+                        "With an internet address here, RoachArcade asks before it loads EmulatorJS from it. Set a local data folder to play ROMs with nothing fetched."
+                    )
+                    .font(.roach(size: 12, weight: .medium))
+                    .foregroundStyle(RoachPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

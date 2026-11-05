@@ -94,11 +94,14 @@ public enum RoachBrainWikiStore {
             .appendingPathComponent("wiki", isDirectory: true)
     }
 
+    private static func manifest(root: URL) -> WikiManifest? {
+        (try? Data(contentsOf: root.appendingPathComponent(manifestFileName)))
+            .flatMap { try? JSONDecoder().decode(WikiManifest.self, from: $0) }
+    }
+
     public static func status(storagePath: String) -> RoachBrainWikiStatus {
         let root = wikiRootURL(storagePath: storagePath)
-        let manifestURL = root.appendingPathComponent(manifestFileName)
-        let decoded = (try? Data(contentsOf: manifestURL))
-            .flatMap { try? JSONDecoder().decode(WikiManifest.self, from: $0) }
+        let decoded = manifest(root: root)
 
         return RoachBrainWikiStatus(
             rootPath: root.path,
@@ -113,6 +116,11 @@ public enum RoachBrainWikiStore {
     public static func rebuildFromMemories(storagePath: String, memories: [RoachBrainMemory]) throws
         -> RoachBrainWikiStatus
     {
+        defer { RoachBrainFiles.makeOwnerOnly(storagePath: storagePath) }
+        return try compile(storagePath: storagePath, memories: memories)
+    }
+
+    fileprivate static func compile(storagePath: String, memories: [RoachBrainMemory]) throws -> RoachBrainWikiStatus {
         try RoachNetDeveloperPaths.ensureWorkspaceDirectories(storagePath: storagePath)
 
         let root = wikiRootURL(storagePath: storagePath)
@@ -172,32 +180,45 @@ public enum RoachBrainWikiStore {
         return status(storagePath: storagePath)
     }
 
-    public static func contextBlock(storagePath: String, query: String, matches: [RoachBrainMatch]) -> String {
+    public static func contextBlock(
+        storagePath: String, query: String, matches: [RoachBrainMatch], onlyMatchedPages: Bool = false
+    ) -> String {
         let root = wikiRootURL(storagePath: storagePath)
         let status = status(storagePath: storagePath)
         guard status.pageCount > 0 else { return "" }
 
-        let directPagePaths = matches.compactMap { match -> String? in
-            let candidate = pagesURL(root: root).appendingPathComponent("\(slug(for: match.memory.title)).md")
-            return FileManager.default.fileExists(atPath: candidate.path) ? candidate.path : nil
+        let directPagePaths: [String]
+        if onlyMatchedPages {
+            let ids = Set(matches.map(\.memory.id))
+            directPagePaths = (manifest(root: root)?.pages ?? [])
+                .filter { ids.contains($0.id) && FileManager.default.fileExists(atPath: $0.path) }
+                .map(\.path)
+        } else {
+            directPagePaths = matches.compactMap { match -> String? in
+                let candidate = pagesURL(root: root).appendingPathComponent("\(slug(for: match.memory.title)).md")
+                return FileManager.default.fileExists(atPath: candidate.path) ? candidate.path : nil
+            }
         }
 
         let queryTokens = tokenSet(from: query)
-        let discoveredPagePaths =
-            (try? FileManager.default.contentsOfDirectory(
-                at: pagesURL(root: root),
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            ))?
-            .filter { $0.pathExtension.lowercased() == "md" }
-            .compactMap { url -> (URL, Int)? in
-                guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-                let hits = queryTokens.intersection(tokenSet(from: text)).count
-                return hits > 0 ? (url, hits) : nil
-            }
-            .sorted { lhs, rhs in lhs.1 > rhs.1 }
-            .map { $0.0.path }
-            ?? []
+        var discoveredPagePaths: [String] = []
+        if !onlyMatchedPages {
+            discoveredPagePaths =
+                (try? FileManager.default.contentsOfDirectory(
+                    at: pagesURL(root: root),
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ))?
+                .filter { $0.pathExtension.lowercased() == "md" }
+                .compactMap { url -> (URL, Int)? in
+                    guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+                    let hits = queryTokens.intersection(tokenSet(from: text)).count
+                    return hits > 0 ? (url, hits) : nil
+                }
+                .sorted { lhs, rhs in lhs.1 > rhs.1 }
+                .map { $0.0.path }
+                ?? []
+        }
 
         var seen = Set<String>()
         let selectedPaths = (directPagePaths + discoveredPagePaths).filter { seen.insert($0).inserted }.prefix(3)
@@ -413,11 +434,68 @@ public enum RoachBrainWikiStore {
     }
 }
 
+public enum RoachBrainFiles {
+    static let folderMode = 0o700
+    static let fileMode = 0o600
+
+    public static func makeOwnerOnly(storagePath: String) {
+        let fileManager = FileManager.default
+        func visit(_ path: String) {
+            guard
+                let attributes = try? fileManager.attributesOfItem(atPath: path),
+                let kind = attributes[.type] as? FileAttributeType
+            else {
+                return
+            }
+            let wanted: Int
+            switch kind {
+            case .typeDirectory:
+                wanted = folderMode
+            case .typeRegular:
+                wanted = fileMode
+            default:
+                return
+            }
+            if mode(attributes) != wanted {
+                try? fileManager.setAttributes([.posixPermissions: NSNumber(value: wanted)], ofItemAtPath: path)
+            }
+            guard kind == .typeDirectory else { return }
+            for name in (try? fileManager.contentsOfDirectory(atPath: path)) ?? [] {
+                visit((path as NSString).appendingPathComponent(name))
+            }
+        }
+        visit(RoachNetDeveloperPaths.roachBrainRoot(storagePath: storagePath))
+    }
+
+    public static func tightenIfLoose(storagePath: String) {
+        let paths = [
+            RoachNetDeveloperPaths.roachBrainRoot(storagePath: storagePath),
+            RoachNetDeveloperPaths.roachBrainCatalogURL(storagePath: storagePath).path,
+        ]
+        let loose = paths.contains { path in
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: path), let found = mode(attributes)
+            else {
+                return false
+            }
+            return found & 0o077 != 0
+        }
+        if loose {
+            makeOwnerOnly(storagePath: storagePath)
+        }
+    }
+
+    private static func mode(_ attributes: [FileAttributeKey: Any]) -> Int? {
+        let value = attributes[.posixPermissions]
+        return (value as? NSNumber)?.intValue ?? (value as? Int)
+    }
+}
+
 public enum RoachBrainStore {
     private static let maxMemories = 180
 
     public static func load(storagePath: String) -> [RoachBrainMemory] {
         let url = RoachNetDeveloperPaths.roachBrainCatalogURL(storagePath: storagePath)
+        RoachBrainFiles.tightenIfLoose(storagePath: storagePath)
         guard
             let data = try? Data(contentsOf: url),
             let decoded = try? JSONDecoder().decode([RoachBrainMemory].self, from: data)
@@ -430,10 +508,11 @@ public enum RoachBrainStore {
 
     public static func save(_ memories: [RoachBrainMemory], storagePath: String) throws {
         try RoachNetDeveloperPaths.ensureWorkspaceDirectories(storagePath: storagePath)
+        defer { RoachBrainFiles.makeOwnerOnly(storagePath: storagePath) }
         let trimmed = trim(memories.sorted(by: sortNewestFirst))
         let data = try JSONEncoder.pretty.encode(trimmed)
         try data.write(to: RoachNetDeveloperPaths.roachBrainCatalogURL(storagePath: storagePath), options: [.atomic])
-        _ = try? RoachBrainWikiStore.rebuildFromMemories(storagePath: storagePath, memories: trimmed)
+        _ = try? RoachBrainWikiStore.compile(storagePath: storagePath, memories: trimmed)
     }
 
     @discardableResult
@@ -518,25 +597,24 @@ public enum RoachBrainStore {
             let summaryTokens = tokenSet(from: summary)
             let bodyTokens = tokenSet(from: body)
 
-            var score = 0.0
-
-            if normalizedQuery.isEmpty {
-                score += memory.pinned ? 30 : 10
-            } else {
-                if title.contains(normalizedQuery) { score += 110 }
-                if summary.contains(normalizedQuery) { score += 60 }
-                if body.contains(normalizedQuery) { score += 40 }
+            var wordScore = 0.0
+            if !normalizedQuery.isEmpty {
+                if title.contains(normalizedQuery) { wordScore += 110 }
+                if summary.contains(normalizedQuery) { wordScore += 60 }
+                if body.contains(normalizedQuery) { wordScore += 40 }
             }
 
             let titleHits = Double(queryTokens.intersection(titleTokens).count)
             let summaryHits = Double(queryTokens.intersection(summaryTokens).count)
             let bodyHits = Double(queryTokens.intersection(bodyTokens).count)
 
-            score += titleHits * 30
-            score += summaryHits * 14
-            score += bodyHits * 8
-            score += Double(matchedTags.count) * 18
+            wordScore += titleHits * 30
+            wordScore += summaryHits * 14
+            wordScore += bodyHits * 8
 
+            var score = wordScore
+            if normalizedQuery.isEmpty { score += memory.pinned ? 30 : 10 }
+            if wordScore > 0 || normalizedQuery.isEmpty { score += Double(matchedTags.count) * 18 }
             if memory.pinned { score += 24 }
             guard score > 0 else { return nil }
             score += recencyBonus(for: memory)
@@ -551,6 +629,20 @@ public enum RoachBrainStore {
                 }
                 return lhs.score > rhs.score
             }.prefix(limit))
+    }
+
+    public static func isLocalModelExchange(_ memory: RoachBrainMemory, isHostedModel: (String) -> Bool) -> Bool {
+        let tags = Set(memory.tags.map { $0.lowercased() })
+        let isExchange =
+            (tags.contains("roachclaw") && tags.contains("chat")) || (tags.contains("dev") && tags.contains("assist"))
+        return isExchange && !memory.tags.contains(where: isHostedModel)
+    }
+
+    public static func matches(
+        _ matches: [RoachBrainMatch], forHostedModel hosted: Bool, isHostedModel: (String) -> Bool
+    ) -> [RoachBrainMatch] {
+        guard hosted else { return matches }
+        return matches.filter { !isLocalModelExchange($0.memory, isHostedModel: isHostedModel) }
     }
 
     public static func markAccessed(memoryIDs: [String], storagePath: String) throws {

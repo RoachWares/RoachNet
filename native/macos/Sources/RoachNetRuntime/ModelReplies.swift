@@ -416,7 +416,8 @@ extension NativeModelServer {
         let structured = request.format != .text
         let answer: SubscriptionModels.Reply
         do {
-            answer = try subscriptions.reply(provider, model: model, messages: messages) { piece in
+            answer = try subscriptions.reply(provider, model: model, messages: messages, tools: request.planTools) {
+                piece in
                 guard !structured else { return }
                 let ready = gate.feed(piece)
                 if !ready.isEmpty { onDelta(.content(ready)) }

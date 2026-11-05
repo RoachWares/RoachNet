@@ -188,6 +188,7 @@ struct OrgAgent: Codable {
     var sessionState: JSON?
     var createdAt: String
     var updatedAt: String
+    var adapterNotice: String?
 }
 
 struct OrgConfigRevision: Codable {
@@ -430,6 +431,8 @@ struct OrgRun: Codable {
     var coalescedCount: Int = 0
     var retryOfRunId: String?
     var createdAt: String
+    var adapterVersion: String?
+    var unrecognizedEvents: [String: Int]?
 }
 
 struct OrgWakeRequest: Codable {

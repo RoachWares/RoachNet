@@ -81,6 +81,10 @@ enum OrgAdapters {
         return allowed ? url.withoutCredentials : nil
     }
 
+    static func staysOnHttps(_ endpoint: String) -> Bool {
+        endpoint.lowercased().hasPrefix("https://")
+    }
+
     static func endpointRefusal(_ raw: String?, otherwise: String) -> String {
         if let raw, WebURL(raw)?.hasCredentials == true {
             return "An agent's address can't carry a user name or password. Keep credentials in the agent's secret."
@@ -297,7 +301,8 @@ struct OrgAgentLoopAdapter: OrgAdapter {
             ]
             let response = try HTTPClient.request(
                 baseURL + "/api/chat", method: "POST", headers: headers, body: body.serializedData(),
-                timeoutMs: timeoutMs, maxResponseBytes: 8 << 20)
+                timeoutMs: timeoutMs, maxResponseBytes: 8 << 20,
+                httpsOnly: OrgAdapters.staysOnHttps(baseURL))
             guard (200..<300).contains(response.status) else {
                 throw RuntimeError("model server returned \(response.status)")
             }
@@ -311,7 +316,8 @@ struct OrgAgentLoopAdapter: OrgAdapter {
             let body: JSON = ["model": JSON(model), "messages": .array(messages), "temperature": JSON(temperature)]
             let response = try HTTPClient.request(
                 baseURL + "/v1/chat/completions", method: "POST", headers: headers, body: body.serializedData(),
-                timeoutMs: timeoutMs, maxResponseBytes: 8 << 20)
+                timeoutMs: timeoutMs, maxResponseBytes: 8 << 20,
+                httpsOnly: OrgAdapters.staysOnHttps(baseURL))
             guard (200..<300).contains(response.status) else {
                 throw RuntimeError("provider returned \(response.status)")
             }
@@ -583,7 +589,8 @@ struct OrgHTTPAdapter: OrgAdapter {
         do {
             let response = try HTTPClient.request(
                 url, method: "POST", headers: headers, body: body.serializedData(), timeoutMs: io.remainingMs,
-                maxResponseBytes: 4 << 20)
+                maxResponseBytes: 4 << 20,
+                httpsOnly: OrgAdapters.staysOnHttps(url))
             let json = (try? JSON.parse(response.body)) ?? .object(JSONObject())
             io.log("stdout", String(decoding: response.body.prefix(16_000), as: UTF8.self))
             guard (200..<300).contains(response.status) else {
@@ -697,6 +704,7 @@ struct OrgProcessAdapter: OrgAdapter {
             span?.end(level: .error, statusMessage: "Could not start \(command): \(error.localizedDescription)")
             return .failure("Could not start \(command): \(error.localizedDescription)", code: "spawn_failed")
         }
+        let processes = OrgRunProcesses(leader: process.processIdentifier)
         var outcome = "succeeded"
         while process.isRunning {
             if io.isCancelled {
@@ -707,14 +715,10 @@ struct OrgProcessAdapter: OrgAdapter {
                 outcome = "timed_out"
                 break
             }
+            processes.watch()
             usleep(100_000)
         }
-        if process.isRunning {
-            process.terminate()
-            let grace = Date().addingTimeInterval(5)
-            while process.isRunning && Date() < grace { usleep(100_000) }
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
+        processes.end(grace: 5)
         process.waitUntilExit()
         span?.end(
             output: JSON(lastLine.value.isEmpty ? nil : String(lastLine.value.prefix(2_000))),

@@ -12,6 +12,7 @@ final class DownloadJob {
     let descriptorUrl: String?
     let expectedSha256: String?
     let parts: [JSON]
+    let httpsOnly: Bool
     var totalBytes: Int64?
     var bytesReceived: Int64 = 0
     let createdAt = JS.isoNow()
@@ -29,7 +30,8 @@ final class DownloadJob {
     var resumable: Bool { filetype != "dmg" }
 
     init(
-        url: String, filepath: String, filetype: String, descriptorUrl: String?, expectedSha256: String?, parts: [JSON]
+        url: String, filepath: String, filetype: String, descriptorUrl: String?, expectedSha256: String?, parts: [JSON],
+        httpsOnly: Bool = false
     ) {
         self.url = url
         self.filepath = filepath
@@ -37,6 +39,7 @@ final class DownloadJob {
         self.descriptorUrl = descriptorUrl
         self.expectedSha256 = expectedSha256
         self.parts = parts
+        self.httpsOnly = httpsOnly
     }
 
     var json: JSON {
@@ -134,7 +137,7 @@ extension NativeRuntime {
         return normalized.sorted { $0["index"].jsNumber < $1["index"].jsNumber }
     }
 
-    func resolveDownloadDescriptor(_ rawUrl: JSON) throws -> (
+    func resolveDownloadDescriptor(_ rawUrl: JSON, httpsOnly: Bool = false) throws -> (
         url: String?, descriptorUrl: String?, sha256: String?, filename: String?, parts: [JSON]
     ) {
         guard let descriptorUrl = parseDownloadUrl(rawUrl), isAppsDownloadDescriptorUrl(descriptorUrl) else {
@@ -145,7 +148,7 @@ extension NativeRuntime {
             headers: [
                 "accept": "application/json",
                 "user-agent": "RoachNet/\(version) descriptor-resolver",
-            ], timeoutMs: 30_000, maxResponseBytes: 2 * 1024 * 1024)
+            ], timeoutMs: 30_000, maxResponseBytes: 2 * 1024 * 1024, httpsOnly: httpsOnly)
         if !response.ok {
             throw RuntimeError("HTTP \(response.status) while resolving \(WebURL.display(descriptorUrl))")
         }
@@ -169,9 +172,16 @@ extension NativeRuntime {
     func queueDownload(
         _ rawUrl: String, _ destinationDirectory: String, _ filetype: String,
         filename: String? = nil, descriptorUrl: String? = nil, expectedSha256: String? = nil,
-        parts: [JSON] = [], afterDownload: ((DownloadJob) throws -> Void)? = nil
+        parts: [JSON] = [], httpsOnly: Bool = false,
+        afterDownload: ((DownloadJob) throws -> Void)? = nil
     ) throws -> DownloadJob? {
         guard let url = parseDownloadUrl(JSON(rawUrl)) else { return nil }
+        if httpsOnly {
+            for address in [url] + parts.map({ $0["url"].jsString }) where !address.lowercased().hasPrefix("https://") {
+                throw requestError(
+                    "This download goes over https only, and \(WebURL.display(address)) isn't https.", 403)
+            }
+        }
         try? Files.mkdirp(destinationDirectory)
         let fallbackName = "\(JS.randomUUID()).\(filetype.isEmpty ? "download" : filetype)"
         var chosen = safeFileName(JSON(filename ?? fileNameForUrl(JSON(url), fallbackName)), fallbackName)
@@ -190,7 +200,8 @@ extension NativeRuntime {
             }
             let job = DownloadJob(
                 url: url, filepath: filepath, filetype: filetype, descriptorUrl: descriptorUrl,
-                expectedSha256: expectedSha256, parts: parts)
+                expectedSha256: expectedSha256, parts: parts,
+                httpsOnly: httpsOnly)
             job.afterDownload = afterDownload
             downloadWriters[downloadPathKey(filepath)] = job
             downloadJobs = Self.trimmedDownloadJobs([job] + downloadJobs)
@@ -275,21 +286,25 @@ extension NativeRuntime {
 
     func queueResolvedDownload(
         _ rawUrl: JSON, _ destinationDirectory: String, _ filetype: String,
-        expectedSha256: String? = nil,
+        expectedSha256: String? = nil, httpsOnly: Bool = false,
         afterDownload: ((DownloadJob) throws -> Void)? = nil
     ) throws -> DownloadJob? {
         let pinned = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let pinned, !JS.matches("^[a-f0-9]{64}$", pinned) {
             throw requestError("The expected checksum is not a SHA-256.", 422)
         }
-        let resolved = try resolveDownloadDescriptor(rawUrl)
+        if httpsOnly, let address = parseDownloadUrl(rawUrl), !address.lowercased().hasPrefix("https://") {
+            throw requestError("This download goes over https only, and \(WebURL.display(address)) isn't https.", 403)
+        }
+        let resolved = try resolveDownloadDescriptor(rawUrl, httpsOnly: httpsOnly)
         guard let url = resolved.url else { return nil }
         if let pinned, let descriptorSha = resolved.sha256, pinned != descriptorSha {
             throw requestError("The download descriptor's checksum does not match the catalog.", 422)
         }
         return try queueDownload(
             url, destinationDirectory, filetype, filename: resolved.filename, descriptorUrl: resolved.descriptorUrl,
-            expectedSha256: pinned ?? resolved.sha256, parts: resolved.parts, afterDownload: afterDownload)
+            expectedSha256: pinned ?? resolved.sha256, parts: resolved.parts, httpsOnly: httpsOnly,
+            afterDownload: afterDownload)
     }
 
     private func updateProgress(_ job: DownloadJob, received: Int64, total: Int64?) {
@@ -343,6 +358,7 @@ extension NativeRuntime {
                 headers: ["user-agent": "RoachNet/\(version) native-downloader"],
                 maxBytes: maxBytes,
                 resumeFrom: offset,
+                httpsOnly: job.httpsOnly,
                 onResponse: { restart in
                     if restart {
                         try handle.truncate(atOffset: 0)
@@ -556,7 +572,8 @@ extension NativeRuntime {
             let remaining = max(1, Int(deadline.timeIntervalSinceNow * 1000))
             let response = try HTTPClient.request(
                 part["url"].jsString, headers: ["user-agent": "RoachNet/\(version) native-downloader chunked"],
-                timeoutMs: remaining)
+                timeoutMs: remaining,
+                httpsOnly: job.httpsOnly)
             if !response.ok {
                 throw RuntimeError("HTTP \(response.status) while downloading \(WebURL.display(part["url"].jsString))")
             }
@@ -969,7 +986,7 @@ extension NativeRuntime {
 
     func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }
 
-    func handleCompanionInstall(_ body: JSON) throws -> JSON {
+    func handleCompanionInstall(_ body: JSON, httpsOnly: Bool = false) throws -> JSON {
         let action = (body["action"] || body["type"] || "").jsString.trimmingCharacters(in: .whitespacesAndNewlines)
         if action.isEmpty { throw requestError("App Store install action is missing.", 400) }
         let pmtiles = Path.join(storageRoot, "maps", "pmtiles")
@@ -1018,13 +1035,13 @@ extension NativeRuntime {
             let filetype = (body["filetype"] || body["resourceType"] || "").jsString.lowercased()
             if !rawUrl.truthy { throw requestError("Direct App Store download URL is missing.", 400) }
             if ["map", "pmtiles"].contains(filetype) {
-                let job = try queueResolvedDownload(rawUrl, pmtiles, "pmtiles")
+                let job = try queueResolvedDownload(rawUrl, pmtiles, "pmtiles", httpsOnly: httpsOnly)
                 return appStoreInstallResponse(
                     action, job.map { [$0] } ?? [], job != nil ? "Map download queued." : "No map URL provided.",
                     JSONObject([("filetype", JSON(filetype))]))
             }
             if ["zim", "knowledge", "education"].contains(filetype) {
-                let job = try queueResolvedDownload(rawUrl, zim, "zim")
+                let job = try queueResolvedDownload(rawUrl, zim, "zim", httpsOnly: httpsOnly)
                 return appStoreInstallResponse(
                     action, job.map { [$0] } ?? [], job != nil ? "Knowledge pack queued." : "No ZIM URL provided.",
                     JSONObject([("filetype", JSON(filetype))]))
@@ -1122,11 +1139,18 @@ extension NativeRuntime {
             provider: modelServerIsOllama ? "ollama" : "roachinference")
         var headers: [String: String] = [:]
         if let generation { headers["traceparent"] = generation.traceparent }
-        if plan, isOwnRoachInference(modelServerBaseUrl) { headers[Self.planKeyHeader] = planKey }
+        var forwarded = body
+        if plan, isOwnRoachInference(modelServerBaseUrl) {
+            headers[Self.planKeyHeader] = planKey
+            if var object = body.objectValue {
+                object["roachnet_plan_tools"] = true
+                forwarded = .object(object)
+            }
+        }
         do {
             let reply = try HTTPClient.fetchJSON(
-                urlJoin("/api/chat", modelServerBaseUrl), method: "POST", headers: headers, body: body.serializedData(),
-                timeoutMs: 120_000)
+                urlJoin("/api/chat", modelServerBaseUrl), method: "POST", headers: headers,
+                body: forwarded.serializedData(), timeoutMs: plan ? 610_000 : 120_000)
             let usage = TraceUsage(
                 inputTokens: (reply["prompt_eval_count"].clampedInt(0...(1 << 50)) ?? 0),
                 outputTokens: (reply["eval_count"].clampedInt(0...(1 << 50)) ?? 0))

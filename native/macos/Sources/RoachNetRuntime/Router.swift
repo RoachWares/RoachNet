@@ -308,9 +308,16 @@ extension NativeRuntime {
         case ("POST", "/api/roachclaw/mail/messages"): return ok(upsertRoachClawMailMessage(try body()))
         case ("POST", "/api/roachclaw/mail/drafts"): return ok(upsertRoachClawMailDraft(try body()))
         case ("GET", "/api/roachclaw/tokens"): return ok(roachClawPublicApiTokensState())
-        case ("GET", "/api/roachclaw/subscriptions"): return ok(["subscriptions": subscriptionModels.status()])
+        case ("GET", "/api/roachclaw/subscriptions"):
+            return ok([
+                "subscriptions": subscriptionModels.status(),
+                "useMyTools": JSON(subscriptionModels.settings.useMyTools),
+            ])
         case ("PUT", "/api/roachclaw/subscriptions"), ("PATCH", "/api/roachclaw/subscriptions"):
             let change = try body()
+            if !change["useMyTools"].isUndefined, change["useMyTools"].boolValue == nil {
+                throw requestError("useMyTools is true or false.")
+            }
             try subscriptionModels.update { settings in
                 if let value = change["claude"].boolValue ?? change["claude"]["enabled"].boolValue {
                     settings.claude = value
@@ -318,9 +325,13 @@ extension NativeRuntime {
                 if let value = change["codex"].boolValue ?? change["codex"]["enabled"].boolValue {
                     settings.codex = value
                 }
+                if let value = change["useMyTools"].boolValue { settings.useMyTools = value }
             }
             installedModelsCache.invalidate(modelServerBaseUrl)
-            return ok(["subscriptions": subscriptionModels.status()])
+            return ok([
+                "subscriptions": subscriptionModels.status(),
+                "useMyTools": JSON(subscriptionModels.settings.useMyTools),
+            ])
         case ("POST", "/api/roachclaw/tokens"): return ok(createRoachClawApiToken(try body()))
         case ("GET", "/api/roachclaw/cloud-providers"): return ok(roachClawPublicCloudProviderKeysState())
         case ("POST", "/api/roachclaw/cloud-providers"): return ok(try upsertRoachClawCloudProviderKey(try body()))
@@ -342,17 +353,10 @@ extension NativeRuntime {
         case ("GET", "/api/companion/theme"): return ok(companionTheme())
         case ("POST", "/api/companion/install"):
             let payload = try body()
-            if request.header("x-roachtail-auth-kind")?.trimmingCharacters(in: .whitespaces).lowercased() == "peer" {
-                for key in ["url", "mirrorUrl", "sourceUrl"] where payload[key].truthy {
-                    let verdict = checkRoachClawOutboundUrl(payload[key], blockPrivate: true)
-                    if !verdict["ok"].truthy {
-                        throw requestError(
-                            "Paired devices can only queue downloads from public hosts (\(verdict["reason"].jsString)).",
-                            403)
-                    }
-                }
-            }
-            return ok(try handleCompanionInstall(payload))
+            let peer =
+                request.header("x-roachtail-auth-kind")?.trimmingCharacters(in: .whitespaces).lowercased() == "peer"
+            if peer, let refusal = peerDownloadRefusal(payload) { throw requestError(refusal, 403) }
+            return ok(try handleCompanionInstall(payload, httpsOnly: peer))
         case ("GET", "/api/companion/chat/sessions"): return ok(companionChatSessions())
         case ("POST", "/api/companion/chat/sessions"): return ok(createCompanionChatSession(try body()), 201)
         case ("POST", "/api/companion/chat/send"):

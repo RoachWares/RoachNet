@@ -3,7 +3,7 @@ import Foundation
 import GameController
 import WebKit
 
-private struct RoachArcadeESDEGame {
+struct RoachArcadeESDEGame: Sendable, Equatable {
     var title: String
     var system: String
     var romPath: String
@@ -14,6 +14,7 @@ private struct RoachArcadeESDEGame {
 private final class RoachArcadeESDEGameListParser: NSObject, XMLParserDelegate {
     private let baseURL: URL
     private let system: String
+    private let coversURL: URL?
     private var currentElement = ""
     private var currentValues: [String: String] = [:]
     private var currentText = ""
@@ -21,9 +22,10 @@ private final class RoachArcadeESDEGameListParser: NSObject, XMLParserDelegate {
 
     private(set) var games: [RoachArcadeESDEGame] = []
 
-    init(baseURL: URL, system: String) {
+    init(baseURL: URL, system: String, coversURL: URL? = nil) {
         self.baseURL = baseURL
         self.system = system
+        self.coversURL = coversURL
     }
 
     func parser(
@@ -78,9 +80,10 @@ private final class RoachArcadeESDEGameListParser: NSObject, XMLParserDelegate {
         let title =
             currentValues["name"]?.nilIfBlank
             ?? URL(fileURLWithPath: romPath).deletingPathExtension().lastPathComponent
-        let artworkPath = currentValues["image"].flatMap { value in
-            value.nilIfBlank.map { resolveESDEPath($0, baseURL: baseURL) }
-        }
+        let artworkPath =
+            currentValues["image"].flatMap { value in
+                value.nilIfBlank.map { resolveESDEPath($0, baseURL: baseURL) }
+            } ?? downloadedCover(forROMPath: romPath)
         let notes = currentValues["desc"]?.nilIfBlank ?? ""
 
         return RoachArcadeESDEGame(
@@ -90,6 +93,17 @@ private final class RoachArcadeESDEGameListParser: NSObject, XMLParserDelegate {
             artworkPath: artworkPath,
             notes: notes
         )
+    }
+
+    private func downloadedCover(forROMPath romPath: String) -> String? {
+        let systemFolder = baseURL.standardizedFileURL.path
+        guard let coversURL, romPath.hasPrefix(systemFolder + "/") else { return nil }
+        let relative = String(romPath.dropFirst(systemFolder.count + 1))
+        let name = (relative as NSString).deletingPathExtension
+        guard !name.isEmpty else { return nil }
+        return ["png", "jpg"]
+            .map { coversURL.appendingPathComponent(name).appendingPathExtension($0).standardizedFileURL.path }
+            .first { FileManager.default.fileExists(atPath: $0) }
     }
 
     private func resolveESDEPath(_ rawValue: String, baseURL: URL) -> String {
@@ -106,12 +120,101 @@ private final class RoachArcadeESDEGameListParser: NSObject, XMLParserDelegate {
     }
 }
 
+private struct RoachArcadeESDEFolders {
+    var roms: URL
+    var media: URL
+
+    static func read(appData: URL, home: URL) -> RoachArcadeESDEFolders {
+        let settingsURL = ["settings/es_settings.xml", "es_settings.xml"]
+            .map { appData.appendingPathComponent($0) }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+        let settings = settingsURL.map(RoachArcadeESDESettingsReader.read) ?? [:]
+        return RoachArcadeESDEFolders(
+            roms: folder(settings["ROMDirectory"], home: home)
+                ?? home.appendingPathComponent("ROMs", isDirectory: true),
+            media: folder(settings["MediaDirectory"], home: home)
+                ?? appData.appendingPathComponent("downloaded_media", isDirectory: true)
+        )
+    }
+
+    private static func folder(_ value: String?, home: URL) -> URL? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        if value == "~" { return home }
+        if value.hasPrefix("~/") { return home.appendingPathComponent(String(value.dropFirst(2)), isDirectory: true) }
+        if value.hasPrefix("/") { return URL(fileURLWithPath: value, isDirectory: true) }
+        return nil
+    }
+}
+
+private final class RoachArcadeESDESettingsReader: NSObject, XMLParserDelegate {
+    private var values: [String: String] = [:]
+
+    static func read(_ url: URL) -> [String: String] {
+        guard let data = try? Data(contentsOf: url), var text = String(data: data, encoding: .utf8),
+            text.range(of: "<!DOCTYPE", options: .caseInsensitive) == nil
+        else { return [:] }
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        if let declaration = text.range(of: #"^\s*<\?xml[^>]*\?>"#, options: .regularExpression) {
+            text.removeSubrange(declaration)
+        }
+        let reader = RoachArcadeESDESettingsReader()
+        let parser = XMLParser(data: Data("<settings>\(text)</settings>".utf8))
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = reader
+        _ = parser.parse()
+        return reader.values
+    }
+
+    func parser(
+        _ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        guard elementName == "string", let name = attributeDict["name"], let value = attributeDict["value"] else {
+            return
+        }
+        values[name] = value
+    }
+}
+
+enum RoachArcadeScan: Sendable {
+    case roms(folder: URL, files: [URL])
+    case esde(folder: URL, entries: [RoachArcadeESDEGame])
+    case failed(problem: String)
+}
+
+enum RoachArcadeFolderImport: Sendable {
+    case esde
+    case roms
+}
+
+enum RoachArcadeCheatWords {
+    static func switchLabel(_ cheat: RoachArcadeCheat) -> String { cheat.name }
+    static func switchHint(_ cheat: RoachArcadeCheat) -> String {
+        "Code \(cheat.code). The player uses it while it's on."
+    }
+    static func removeLabel(_ cheat: RoachArcadeCheat) -> String { "Remove \(cheat.name)" }
+    static let addLabel = "Add cheat"
+}
+
 struct RoachArcadeRunnerDiagnostic: Identifiable, Hashable {
     var id: String
     var label: String
     var value: String
     var detail: String
     var isReady: Bool
+}
+
+struct RoachArcadePlayerConsent: Identifiable, Equatable {
+    let gameID: UUID
+    let title: String
+    let address: String
+    var id: UUID { gameID }
+}
+
+struct RoachArcadeLibraryUnreadable: LocalizedError {
+    var errorDescription: String? {
+        "RoachArcade won't save over a game library it couldn't load. Move library.json aside to start a new one."
+    }
 }
 
 struct RoachArcadeSystemSummary: Identifiable, Hashable {
@@ -170,8 +273,11 @@ final class RoachArcadeLibraryStore: ObservableObject {
     @Published var searchText = ""
     @Published var libraryFilter: RoachArcadeLibraryFilter = .all
     @Published private(set) var connectedControllers: [String] = []
+    @Published var playerConsent: RoachArcadePlayerConsent?
+    @Published private(set) var scanLine: String?
 
     private var storageRoot: URL?
+    private var libraryUnreadable = false
     private let fileManager = FileManager.default
     private var controllerObservers: [NSObjectProtocol] = []
 
@@ -298,8 +404,8 @@ final class RoachArcadeLibraryStore: ObservableObject {
             RoachArcadeRunnerDiagnostic(
                 id: "emulatorjs",
                 label: "EmulatorJS",
-                value: emulatorReady ? "Ready" : "Missing",
-                detail: emulatorPath.isEmpty ? "Loads from a CDN until you set a local loader path." : emulatorPath,
+                value: playerNeedsConsent ? "Asks first" : (emulatorReady ? "Ready" : "Missing"),
+                detail: emulatorDetail,
                 isReady: emulatorReady
             ),
             RoachArcadeRunnerDiagnostic(
@@ -333,6 +439,57 @@ final class RoachArcadeLibraryStore: ObservableObject {
         ]
     }
 
+    var playerNeedsConsent: Bool {
+        let address = normalizedEmulatorDataPath()
+        return Self.isRemote(address) && library.emulatorJSRemoteApproved != address
+    }
+
+    static func isRemote(_ address: String) -> Bool {
+        address.hasPrefix("http://") || address.hasPrefix("https://")
+    }
+
+    static func playerConsentMessage(title: String, address: String) -> String {
+        "RoachArcade's player isn't part of RoachNet. To play \(title), RoachNet loads EmulatorJS and an emulator core from \(address). "
+            + "Others make them, under their own licenses. That site sees your computer's address when you play; the game file stays on this Mac. "
+            + "To play with nothing fetched, choose a folder with EmulatorJS's data instead."
+    }
+
+    func rememberRemotePlayer(_ address: String) {
+        library.emulatorJSRemoteApproved = address
+        persistAfterMutation(nil)
+    }
+
+    func allowPlayer(_ consent: RoachArcadePlayerConsent) {
+        if playerConsent == consent { playerConsent = nil }
+        rememberRemotePlayer(consent.address)
+        playAfterConsent(consent)
+    }
+
+    func usePlayerFolder(_ folderURL: URL, for consent: RoachArcadePlayerConsent) {
+        if playerConsent == consent { playerConsent = nil }
+        setEmulatorDataPath(folderURL.path)
+        playAfterConsent(consent)
+    }
+
+    func declinePlayer() {
+        playerConsent = nil
+        statusLine = "Nothing was loaded. To play with nothing fetched, set a local EmulatorJS folder in Settings."
+    }
+
+    private func playAfterConsent(_ consent: RoachArcadePlayerConsent) {
+        guard !playerNeedsConsent, let game = games.first(where: { $0.id == consent.gameID }) else { return }
+        play(game)
+    }
+
+    private var emulatorDetail: String {
+        let address = normalizedEmulatorDataPath()
+        guard Self.isRemote(address) else { return library.emulatorJSDataPath }
+        let site = URL(string: address)?.host ?? address
+        return playerNeedsConsent
+            ? "Asks before it loads from \(site). Set a local folder to play with nothing fetched."
+            : "Loads from \(site), as you allowed."
+    }
+
     func configure(storagePath: String) {
         let root = URL(fileURLWithPath: storagePath, isDirectory: true)
             .appendingPathComponent("RoachArcade", isDirectory: true)
@@ -344,6 +501,7 @@ final class RoachArcadeLibraryStore: ObservableObject {
 
     func load() {
         guard let storageRoot else { return }
+        libraryUnreadable = false
         do {
             try fileManager.createDirectory(at: storageRoot, withIntermediateDirectories: true)
             let libraryURL = storageRoot.appendingPathComponent("library.json")
@@ -358,7 +516,12 @@ final class RoachArcadeLibraryStore: ObservableObject {
             decoder.dateDecodingStrategy = .iso8601
             library = try decoder.decode(RoachArcadeLibrary.self, from: data)
             statusLine = "Loaded \(library.games.count) game\(library.games.count == 1 ? "" : "s")."
+            errorLine = nil
         } catch {
+            if fileManager.fileExists(atPath: storageRoot.appendingPathComponent("library.json").path) {
+                libraryUnreadable = true
+                library = .empty
+            }
             errorLine =
                 "RoachArcade couldn't load the game library. Your game files on disk aren't affected. \(error.localizedDescription)"
         }
@@ -366,6 +529,7 @@ final class RoachArcadeLibraryStore: ObservableObject {
 
     func save() throws {
         guard let storageRoot else { return }
+        if libraryUnreadable { throw RoachArcadeLibraryUnreadable() }
         try fileManager.createDirectory(at: storageRoot, withIntermediateDirectories: true)
         let libraryURL = storageRoot.appendingPathComponent("library.json")
         let encoder = JSONEncoder()
@@ -380,15 +544,39 @@ final class RoachArcadeLibraryStore: ObservableObject {
         statusLine = "Added \(game.title)."
     }
 
-    func importROMFolder(_ folderURL: URL) {
+    var isScanning: Bool { scanLine != nil }
+
+    nonisolated static func scanningLine(folder: URL) -> String {
+        "Looking for games in \(folder.lastPathComponent)…"
+    }
+
+    nonisolated static func scanROMFolder(_ folderURL: URL) -> RoachArcadeScan {
         do {
-            let candidates = try scanROMs(in: folderURL)
+            return .roms(folder: folderURL, files: try scanROMs(in: folderURL))
+        } catch {
+            return .failed(problem: "RoachArcade couldn't scan that ROM folder. \(error.localizedDescription)")
+        }
+    }
+
+    nonisolated static func scanESDELibrary(
+        _ folderURL: URL,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> RoachArcadeScan {
+        do {
+            let entries = try scanESDEGameLists(in: folderURL, home: home)
+            return entries.isEmpty ? scanROMFolder(folderURL) : .esde(folder: folderURL, entries: entries)
+        } catch {
+            return .failed(problem: "RoachArcade couldn't import that ES-DE library. \(error.localizedDescription)")
+        }
+    }
+
+    func apply(_ scan: RoachArcadeScan) {
+        switch scan {
+        case .roms(let folderURL, let files):
             var imported = 0
             var existingROMPaths = Set(library.games.compactMap(\.romPath))
-            for romURL in candidates {
-                if !existingROMPaths.insert(romURL.path).inserted {
-                    continue
-                }
+            for romURL in files {
+                guard existingROMPaths.insert(romURL.path).inserted else { continue }
                 let title = romURL.deletingPathExtension().lastPathComponent
                     .replacingOccurrences(of: "_", with: " ")
                     .replacingOccurrences(of: "-", with: " ")
@@ -408,25 +596,11 @@ final class RoachArcadeLibraryStore: ObservableObject {
             }
             persistAfterMutation(
                 "Imported \(imported) ROM\(imported == 1 ? "" : "s") from \(folderURL.lastPathComponent).")
-        } catch {
-            errorLine = "RoachArcade couldn't scan that ROM folder. \(error.localizedDescription)"
-        }
-    }
-
-    func importESDELibrary(_ folderURL: URL) {
-        do {
-            let entries = try scanESDEGameLists(in: folderURL)
-            guard !entries.isEmpty else {
-                importROMFolder(folderURL)
-                return
-            }
-
+        case .esde(_, let entries):
             var imported = 0
             var existingROMPaths = Set(library.games.compactMap(\.romPath))
             for entry in entries {
-                if !existingROMPaths.insert(entry.romPath).inserted {
-                    continue
-                }
+                guard existingROMPaths.insert(entry.romPath).inserted else { continue }
                 appendImportedGame(
                     RoachArcadeGame(
                         title: entry.title,
@@ -442,11 +616,61 @@ final class RoachArcadeLibraryStore: ObservableObject {
                 )
                 imported += 1
             }
-
             persistAfterMutation("Imported \(imported) of \(entries.count) ES-DE game\(entries.count == 1 ? "" : "s").")
-        } catch {
-            errorLine = "RoachArcade couldn't import that ES-DE library. \(error.localizedDescription)"
+        case .failed(let problem):
+            errorLine = problem
         }
+    }
+
+    @discardableResult
+    func startScan(_ kind: RoachArcadeFolderImport, folder: URL) -> Task<Void, Never>? {
+        guard scanLine == nil else { return nil }
+        guard !libraryUnreadable else {
+            errorLine = RoachArcadeLibraryUnreadable().localizedDescription
+            announce(errorLine)
+            return nil
+        }
+        let line = Self.scanningLine(folder: folder)
+        scanLine = line
+        announce(line)
+        return Task { [weak self] in
+            let scan = await Task.detached(priority: .userInitiated) { () -> RoachArcadeScan in
+                switch kind {
+                case .esde: return RoachArcadeLibraryStore.scanESDELibrary(folder)
+                case .roms: return RoachArcadeLibraryStore.scanROMFolder(folder)
+                }
+            }.value
+            guard let self else { return }
+            self.scanLine = nil
+            self.apply(scan)
+            self.announce(self.errorLine ?? self.statusLine)
+        }
+    }
+
+    private func announce(_ words: String?) {
+        guard let words, !words.isEmpty, let app = NSApp else { return }
+        let element: Any
+        if let window = app.keyWindow ?? app.mainWindow {
+            element = window
+        } else {
+            element = app
+        }
+        NSAccessibility.post(
+            element: element,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: words,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
+    }
+
+    func importROMFolder(_ folderURL: URL) {
+        apply(Self.scanROMFolder(folderURL))
+    }
+
+    func importESDELibrary(_ folderURL: URL) {
+        apply(Self.scanESDELibrary(folderURL))
     }
 
     func importMacGame(_ appURL: URL) {
@@ -552,18 +776,21 @@ final class RoachArcadeLibraryStore: ObservableObject {
         persistAfterMutation("Updated runner for \(library.games[index].title).")
     }
 
-    func addCheat(to gameID: UUID, name: String, code: String) {
-        guard let index = library.games.firstIndex(where: { $0.id == gameID }) else { return }
+    @discardableResult
+    func addCheat(to gameID: UUID, name: String, code: String) -> Bool {
+        guard let index = library.games.firstIndex(where: { $0.id == gameID }) else { return false }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedCode.isEmpty else {
             errorLine = "Add a cheat name and code first."
-            return
+            return false
         }
 
-        library.games[index].cheats.append(RoachArcadeCheat(name: trimmedName, code: trimmedCode))
+        let cheat = RoachArcadeCheat(name: trimmedName, code: trimmedCode)
+        library.games[index].cheats.append(cheat)
         library.games[index].updatedAt = Date()
         persistAfterMutation("Added cheat to \(library.games[index].title).")
+        return library.games.contains { $0.id == gameID && $0.cheats.contains { $0.id == cheat.id } }
     }
 
     func deleteCheat(_ cheatID: UUID, from gameID: UUID) {
@@ -766,6 +993,11 @@ final class RoachArcadeLibraryStore: ObservableObject {
 
         switch refreshed.kind {
         case .rom:
+            if playerNeedsConsent {
+                playerConsent = RoachArcadePlayerConsent(
+                    gameID: refreshed.id, title: refreshed.title, address: normalizedEmulatorDataPath())
+                return
+            }
             do {
                 activePlayerSession = try prepareEmbeddedSession(for: refreshed)
                 incrementPlayCount(for: refreshed.id)
@@ -805,25 +1037,37 @@ final class RoachArcadeLibraryStore: ObservableObject {
         persistAfterMutation(nil)
     }
 
+    static func isSameGame(_ a: RoachArcadeGame, _ b: RoachArcadeGame) -> Bool {
+        if a.id == b.id { return true }
+        if let rom = a.romPath, rom == b.romPath { return true }
+        if let program = a.executablePath, program == b.executablePath { return true }
+        return false
+    }
+
     @discardableResult
     private func mergeGame(_ game: RoachArcadeGame) -> Bool {
-        var next = refreshStatus(game)
+        var next = game
         next.updatedAt = Date()
 
-        if let existingIndex = library.games.firstIndex(where: { existing in
-            let existingPaths = [existing.romPath, existing.executablePath, existing.installPath].compactMap(\.self)
-            let nextPaths = [next.romPath, next.executablePath, next.installPath].compactMap(\.self)
-            return existing.id == next.id || existingPaths.contains(where: nextPaths.contains)
-        }) {
+        if let existingIndex = library.games.firstIndex(where: { Self.isSameGame($0, next) }) {
             let existing = library.games[existingIndex]
             next.id = existing.id
             next.cheats = existing.cheats
             next.playCount = existing.playCount
             next.lastPlayedAt = existing.lastPlayedAt
             next.createdAt = existing.createdAt
-            library.games[existingIndex] = next
+            if next.notes.isEmpty { next.notes = existing.notes }
+            next.tags = (existing.tags + next.tags).uniqued()
+            next.favorite = next.favorite || existing.favorite
+            next.artworkPath = next.artworkPath ?? existing.artworkPath
+            next.storeURL = next.storeURL ?? existing.storeURL
+            next.modDirectoryPath = next.modDirectoryPath ?? existing.modDirectoryPath
+            next.runnerPath = next.runnerPath ?? existing.runnerPath
+            next.bottlePath = next.bottlePath ?? existing.bottlePath
+            library.games[existingIndex] = refreshStatus(next)
             return false
         } else {
+            next = refreshStatus(next)
             library.games.append(next)
             selectedGameID = next.id
             return true
@@ -840,9 +1084,13 @@ final class RoachArcadeLibraryStore: ObservableObject {
     private func persistAfterMutation(_ message: String?) {
         do {
             try save()
+            errorLine = nil
             if let message {
                 statusLine = message
             }
+        } catch let refused as RoachArcadeLibraryUnreadable {
+            library = .empty
+            errorLine = refused.localizedDescription
         } catch {
             errorLine = "RoachArcade couldn't save the game library. \(error.localizedDescription)"
         }
@@ -913,10 +1161,10 @@ final class RoachArcadeLibraryStore: ObservableObject {
         return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    private func scanROMs(in folderURL: URL) throws -> [URL] {
+    nonisolated private static func scanROMs(in folderURL: URL) throws -> [URL] {
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
         guard
-            let enumerator = fileManager.enumerator(
+            let enumerator = FileManager.default.enumerator(
                 at: folderURL,
                 includingPropertiesForKeys: keys,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
@@ -925,19 +1173,18 @@ final class RoachArcadeLibraryStore: ObservableObject {
             return []
         }
 
+        let extensions = RoachArcadeCoreResolver.supportedROMExtensions
         var urls: [URL] = []
-        for case let url as URL in enumerator {
-            if RoachArcadeCoreResolver.supportedROMExtensions.contains(url.pathExtension.lowercased()) {
-                urls.append(url)
-            }
+        for case let url as URL in enumerator where extensions.contains(url.pathExtension.lowercased()) {
+            urls.append(url.standardizedFileURL)
         }
         return urls.sorted { $0.path.localizedCaseInsensitiveCompare($1.path) == .orderedAscending }
     }
 
-    private func scanESDEGameLists(in folderURL: URL) throws -> [RoachArcadeESDEGame] {
+    nonisolated private static func scanESDEGameLists(in folderURL: URL, home: URL) throws -> [RoachArcadeESDEGame] {
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
         guard
-            let enumerator = fileManager.enumerator(
+            let enumerator = FileManager.default.enumerator(
                 at: folderURL,
                 includingPropertiesForKeys: keys,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
@@ -947,11 +1194,30 @@ final class RoachArcadeLibraryStore: ObservableObject {
         }
 
         var entries: [RoachArcadeESDEGame] = []
-        for case let url as URL in enumerator where url.lastPathComponent.lowercased() == "gamelist.xml" {
-            let system = url.deletingLastPathComponent().lastPathComponent
+        var esdeFolders: [URL: RoachArcadeESDEFolders] = [:]
+        while let url = enumerator.nextObject() as? URL {
+            if url.lastPathComponent == "downloaded_media" {
+                enumerator.skipDescendants()
+                continue
+            }
+            guard url.lastPathComponent.lowercased() == "gamelist.xml" else { continue }
+            let listFolder = url.deletingLastPathComponent()
+            let system = listFolder.lastPathComponent
+            var baseURL = listFolder
+            var coversURL: URL?
+            let listsFolder = listFolder.deletingLastPathComponent()
+            if listsFolder.lastPathComponent.lowercased() == "gamelists" {
+                let appData = listsFolder.deletingLastPathComponent()
+                let folders = esdeFolders[appData] ?? RoachArcadeESDEFolders.read(appData: appData, home: home)
+                esdeFolders[appData] = folders
+                baseURL = folders.roms.appendingPathComponent(system, isDirectory: true)
+                coversURL = folders.media.appendingPathComponent(system, isDirectory: true)
+                    .appendingPathComponent("covers", isDirectory: true)
+            }
             let parserDelegate = RoachArcadeESDEGameListParser(
-                baseURL: url.deletingLastPathComponent(),
-                system: system.isEmpty ? "ES-DE" : system
+                baseURL: baseURL,
+                system: system.isEmpty ? "ES-DE" : system,
+                coversURL: coversURL
             )
             guard let parser = XMLParser(contentsOf: url) else { continue }
             parser.delegate = parserDelegate

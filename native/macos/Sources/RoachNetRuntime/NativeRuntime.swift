@@ -62,6 +62,7 @@ public final class NativeRuntime {
     lazy var orgService: OrgService = {
         let service = OrgService(runtime: self)
         service.engine.start()
+        service.webhookDoor.openIfEnabled()
         return service
     }()
 

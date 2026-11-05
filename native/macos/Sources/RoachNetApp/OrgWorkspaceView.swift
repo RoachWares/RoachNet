@@ -135,6 +135,7 @@ struct OrgDeskAgent: Decodable, Identifiable, Hashable {
     let adapterType: String?
     let adapterConfig: OrgDeskAdapterConfig?
     let instructions: String?
+    var adapterNotice: String?
 
     var runsOn: String {
         let place = OrgAgentRuntime.label(adapterType)
@@ -412,7 +413,7 @@ struct OrgWorkspaceView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(maxWidth: 660)
+        .frame(maxWidth: 740)
         .accessibilityIdentifier("org.section")
     }
 
@@ -435,6 +436,8 @@ struct OrgWorkspaceView: View {
                 }
             case .issues:
                 OrgIssuesBoard(store: board, companyID: cid, agents: store.agents, config: model.config)
+            case .goals:
+                OrgGoalsBoard(store: board, companyID: cid, agents: store.agents, config: model.config)
             case .chart:
                 OrgChartBoard(store: board)
             case .routines:
@@ -817,6 +820,13 @@ struct OrgWorkspaceView: View {
                                 .font(.roach(size: 11))
                                 .foregroundStyle(RoachPalette.warning)
                                 .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let notice = agent.adapterNotice, !notice.isEmpty {
+                            Text(notice)
+                                .font(.roach(size: 11))
+                                .foregroundStyle(RoachPalette.bronze)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("org.agent.\(agent.id).adapterNotice")
                         }
                     }
                 }

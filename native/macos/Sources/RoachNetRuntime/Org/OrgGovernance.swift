@@ -148,6 +148,37 @@ extension OrgService {
         }
     }
 
+    func ownBudget(_ company: OrgCompanyState, scopeType: String, scopeId: String) -> OrgBudgetPolicy? {
+        company.budgetPolicies.first {
+            $0.scopeType == scopeType && $0.scopeId == scopeId && $0.windowKind == "calendar_month_utc"
+        }
+    }
+
+    func keepOwnBudgetInStep(_ company: inout OrgCompanyState, _ policy: OrgBudgetPolicy) {
+        guard policy.windowKind == "calendar_month_utc",
+            ownBudget(company, scopeType: policy.scopeType, scopeId: policy.scopeId)?.id == policy.id
+        else { return }
+        let cents = policy.isActive ? policy.amountCents : 0
+        switch policy.scopeType {
+        case "company":
+            company.company.budgetMonthlyCents = cents
+            company.company.updatedAt = now
+        case "agent":
+            if let index = company.agents.firstIndex(where: { $0.id == policy.scopeId }) {
+                company.agents[index].budgetMonthlyCents = cents
+                company.agents[index].updatedAt = now
+            }
+        default: break
+        }
+    }
+
+    func companyMonthlyBudgetCents(_ state: OrgCompanyState) -> Int {
+        guard let policy = ownBudget(state, scopeType: "company", scopeId: state.company.id) else {
+            return state.company.budgetMonthlyCents
+        }
+        return policy.isActive ? policy.amountCents : 0
+    }
+
     func windowStart(_ policy: OrgBudgetPolicy) -> String {
         policy.windowKind == "lifetime" ? "1970-01-01T00:00:00.000Z" : orgMonthStart()
     }
@@ -182,8 +213,13 @@ extension OrgService {
             let start = windowStart(policy)
             let (spent, unpriced) = observedSpend(company, policy)
             let incidents = company.budgetIncidents.filter { $0.policyId == policy.id && $0.windowStart == start }
+            func raised(_ kind: String) -> Bool {
+                incidents.contains {
+                    $0.thresholdType == kind && ($0.amountLimit == policy.amountCents || $0.status == "open")
+                }
+            }
             if spent.orgMultiplied(by: 100) >= policy.amountCents.orgMultiplied(by: policy.warnPercent)
-                && !incidents.contains(where: { $0.thresholdType == "soft" })
+                && !raised("soft")
             {
                 company.budgetIncidents.append(
                     OrgBudgetIncident(
@@ -193,7 +229,7 @@ extension OrgService {
                         amountObserved: spent, createdAt: now))
             }
             let overLimit = spent >= policy.amountCents || (policy.unpricedUsagePolicy == "block" && unpriced > 0)
-            let hasHard = incidents.contains { $0.thresholdType == "hard" }
+            let hasHard = raised("hard")
             if overLimit && policy.hardStopEnabled && !hasHard {
                 let approval = OrgApproval(
                     id: OrgIDs.make("apr"), companyId: company.company.id, type: "budget_override_required",
@@ -348,6 +384,7 @@ extension OrgService {
             if let active = body.bool("isActive") { policy.isActive = active }
             policy.updatedAt = now
             if let index { company.budgetPolicies[index] = policy } else { company.budgetPolicies.append(policy) }
+            keepOwnBudgetInStep(&company, policy)
             evaluateBudgets(&company)
             return policy
         }
@@ -358,7 +395,7 @@ extension OrgService {
     func resolveIncident(_ actor: OrgActor, _ companyId: String, _ incidentId: String, _ body: OrgBody) throws -> JSON {
         try requireGrant(try company(companyId), actor, "budgets:manage")
         let status = try body.oneOf("status", ["resolved", "dismissed"]) ?? "resolved"
-        let incident: OrgBudgetIncident = try store.mutateCompany(companyId) { company in
+        let (incident, closedApproval): (OrgBudgetIncident, String?) = try store.mutateCompany(companyId) { company in
             guard let index = company.budgetIncidents.firstIndex(where: { $0.id == incidentId }) else {
                 throw orgNotFound("Incident")
             }
@@ -369,9 +406,27 @@ extension OrgService {
                     &company, scopeType: company.budgetIncidents[index].scopeType,
                     scopeId: company.budgetIncidents[index].scopeId)
             }
-            return company.budgetIncidents[index]
+            var closed: String?
+            if let approvalId = company.budgetIncidents[index].approvalId,
+                let approvalIndex = company.approvals.firstIndex(where: {
+                    $0.id == approvalId && ($0.status == "pending" || $0.status == "revision_requested")
+                })
+            {
+                company.approvals[approvalIndex].status = "cancelled"
+                company.approvals[approvalIndex].decisionNote = "The budget incident was \(status)."
+                company.approvals[approvalIndex].decidedByUserId = actor.userId ?? OrgService.ownerUserId
+                company.approvals[approvalIndex].decidedAt = now
+                company.approvals[approvalIndex].updatedAt = now
+                closed = approvalId
+            }
+            return (company.budgetIncidents[index], closed)
         }
         record(companyId, actor, "budget.incident_\(status)", "budget_incident", incidentId)
+        if let closedApproval {
+            record(
+                companyId, actor, "approval.cancelled", "approval", closedApproval,
+                ["type": JSON("budget_override_required")])
+        }
         engine.kick(companyId)
         return ["incident": OrgCodec.json(incident)]
     }
@@ -809,43 +864,58 @@ extension OrgService {
         return ["run": OrgCodec.json(run)]
     }
 
-    func handleRoutineWebhook(_ publicId: String, headers: [String: String], rawBody: Data) throws -> JSON {
+    struct WebhookTarget {
+        let companyId: String
+        let routineId: String
+        let trigger: OrgRoutineTrigger
+    }
+
+    func webhookTarget(_ publicId: String) -> WebhookTarget? {
         for state in store.allCompanies() {
             for routine in state.routines {
-                guard let trigger = routine.triggers.first(where: { $0.publicId == publicId && $0.kind == "webhook" })
-                else { continue }
-                guard trigger.enabled else { throw orgConflict("Trigger is disabled.") }
-                let secret = store.readSecret(companyId: state.company.id, key: "routine-trigger-\(trigger.id)") ?? ""
-                switch trigger.signingMode {
-                case "bearer":
-                    let provided = (headers["authorization"] ?? "").replacingOccurrences(
-                        of: "Bearer ", with: "", options: [.caseInsensitive, .anchored])
-                    guard !secret.isEmpty, orgConstantTimeEquals(provided, secret) else {
-                        throw requestError("Invalid webhook token.", 401)
-                    }
-                case "hmac_sha256":
-                    guard let timestamp = headers["x-roachnet-timestamp"], let seconds = Double(timestamp),
-                        abs(Date().timeIntervalSince1970 - seconds) <= Double(trigger.replayWindowSec)
-                    else { throw requestError("Stale or missing webhook timestamp.", 401) }
-                    let expected = Encoding.hex(
-                        HMACSHA256.mac(key: Array(secret.utf8), message: Array("\(timestamp).".utf8) + Array(rawBody)))
-                    let provided = (headers["x-roachnet-signature"] ?? "").replacingOccurrences(of: "sha256=", with: "")
-                    guard !secret.isEmpty, orgConstantTimeEquals(provided.lowercased(), expected) else {
-                        throw requestError("Invalid webhook signature.", 401)
-                    }
-                default: break
+                if let trigger = routine.triggers.first(where: { $0.publicId == publicId && $0.kind == "webhook" }) {
+                    return WebhookTarget(companyId: state.company.id, routineId: routine.id, trigger: trigger)
                 }
-                let payload = (try? JSON.parse(rawBody)) ?? .object(JSONObject())
-                let run = try fireRoutine(
-                    state.company.id, routine.id, triggerId: trigger.id, source: "webhook",
-                    payload: [
-                        "variables": payload["variables"].isObject ? payload["variables"] : .object(JSONObject()),
-                        "body": payload,
-                    ], actor: .system)
-                return ["run": OrgCodec.json(run)]
             }
         }
-        throw orgNotFound("Trigger")
+        return nil
+    }
+
+    func handleRoutineWebhook(_ publicId: String, headers: [String: String], rawBody: Data, door: Bool = false) throws
+        -> JSON
+    {
+        guard let target = webhookTarget(publicId) else { throw orgNotFound("Trigger") }
+        let trigger = target.trigger
+        let secret = store.readSecret(companyId: target.companyId, key: "routine-trigger-\(trigger.id)") ?? ""
+        switch trigger.signingMode {
+        case "bearer":
+            let provided = (headers["authorization"] ?? "").replacingOccurrences(
+                of: "Bearer ", with: "", options: [.caseInsensitive, .anchored])
+            guard !secret.isEmpty, orgConstantTimeEquals(provided, secret) else {
+                throw requestError("Invalid webhook token.", 401)
+            }
+        case "hmac_sha256":
+            guard let timestamp = headers["x-roachnet-timestamp"], let seconds = Double(timestamp),
+                abs(Date().timeIntervalSince1970 - seconds) <= Double(trigger.replayWindowSec)
+            else { throw requestError("Stale or missing webhook timestamp.", 401) }
+            let expected = Encoding.hex(
+                HMACSHA256.mac(key: Array(secret.utf8), message: Array("\(timestamp).".utf8) + Array(rawBody)))
+            let provided = (headers["x-roachnet-signature"] ?? "").replacingOccurrences(of: "sha256=", with: "")
+            guard !secret.isEmpty, orgConstantTimeEquals(provided.lowercased(), expected) else {
+                throw requestError("Invalid webhook signature.", 401)
+            }
+        default:
+            if door { throw orgForbidden(OrgWebhookDoor.unsignedRefusal) }
+        }
+        guard trigger.enabled else { throw orgConflict("Trigger is disabled.") }
+        let payload = (try? JSON.parse(rawBody)) ?? .object(JSONObject())
+        let run = try fireRoutine(
+            target.companyId, target.routineId, triggerId: trigger.id, source: "webhook",
+            payload: [
+                "variables": payload["variables"].isObject ? payload["variables"] : .object(JSONObject()),
+                "body": payload,
+            ], actor: .system)
+        return ["run": OrgCodec.json(run)]
     }
 
     func listRuns(_ actor: OrgActor, _ companyId: String, _ query: [String: String]) throws -> JSON {
@@ -929,7 +999,7 @@ extension OrgService {
             "queuedWakes": JSON(state.wakeRequests.filter { $0.status == "queued" }.count),
             "monthSpendCents": JSON(monthSpend),
             "monthTokens": JSON(monthTokens),
-            "companyBudgetCents": JSON(state.company.budgetMonthlyCents),
+            "companyBudgetCents": JSON(companyMonthlyBudgetCents(state)),
             "recentRuns": .array(state.runs.suffix(10).reversed().map { OrgCodec.json($0) }),
             "recentActivity": .array(store.activity(companyId: companyId, limit: 15).map { OrgCodec.json($0) }),
         ]

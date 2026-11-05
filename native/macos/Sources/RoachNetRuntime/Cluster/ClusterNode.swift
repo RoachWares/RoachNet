@@ -29,6 +29,7 @@ final class ClusterNode {
     var digests: [String: String] = [:]
     var peerIDs: [String: String] = [:]
     private var handshakes = ClusterHandshakeGate()
+    var handshakeGate: ClusterHandshakeGate { lock.withLock { handshakes } }
     private var reaper: DispatchSourceTimer?
     #if canImport(dnssd)
     private let bonjour = ClusterBonjour()
@@ -135,7 +136,9 @@ final class ClusterNode {
         let host = ProcessInfo.processInfo.environment["ROACHNET_CLUSTER_HOST"] ?? "0.0.0.0"
         do {
             let listener = try ClusterListener(host: host, port: settings.port)
-            listener.run { [weak self] link in self?.serve(link) }
+            listener.run(
+                admit: { [weak self] address in self?.admit(address) ?? false },
+                handle: { [weak self] link in self?.serve(link) })
             self.listener = listener
             listeningPort = listener.port
             RuntimeLog.write("cluster listening on \(host):\(listener.port) as \(settings.name)")
@@ -291,13 +294,14 @@ final class ClusterNode {
         }
     }
 
+    private func admit(_ address: String) -> Bool {
+        lock.withLock { handshakes.enter(address) }
+    }
+
     private func serve(_ link: ClusterLink) {
-        guard let key else {
-            link.close()
-            return
-        }
         let address = ClusterHandshakeGate.address(of: link.remote)
-        guard lock.withLock({ handshakes.enter(address) }) else {
+        guard let key else {
+            lock.withLock { handshakes.leave(address) }
             link.close()
             return
         }
@@ -310,6 +314,7 @@ final class ClusterNode {
             link.close()
             return
         }
+        lock.withLock { handshakes.remember(address) }
         link.setTimeout(3_600)
         while true {
             guard let (header, payload) = try? link.receive() else { break }

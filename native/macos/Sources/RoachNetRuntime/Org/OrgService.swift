@@ -69,14 +69,19 @@ final class OrgService {
 
     unowned let runtime: NativeRuntime
     let store: OrgStore
+    let cliTools: OrgCLITools
+    let webhookDoor: OrgWebhookDoor
     private(set) var engine: OrgEngine!
 
     init(runtime: NativeRuntime, root: String? = nil) {
         self.runtime = runtime
         let base = root ?? Path.join(runtime.storageRoot, "RoachClaw", "org")
         store = OrgStore(root: base)
+        cliTools = OrgCLITools(root: base)
+        webhookDoor = OrgWebhookDoor(root: base)
         ensureOwnerUser()
         engine = OrgEngine(service: self)
+        webhookDoor.service = self
     }
 
     var root: String { store.root }
@@ -1189,6 +1194,13 @@ final class OrgService {
                 if let parent {
                     guard parent != goal.id, company.goals.contains(where: { $0.id == parent }) else {
                         throw orgInvalid("parentId must be another goal.")
+                    }
+                    var ancestor: String? = parent
+                    var steps = 0
+                    while let current = ancestor, steps <= company.goals.count {
+                        if current == goal.id { throw orgInvalid("A goal can't go under one of its own sub-goals.") }
+                        ancestor = company.goals.first { $0.id == current }?.parentId
+                        steps += 1
                     }
                 }
                 goal.parentId = parent

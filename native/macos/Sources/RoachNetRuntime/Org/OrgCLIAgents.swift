@@ -127,6 +127,40 @@ enum OrgCLILocator {
     }
 }
 
+enum OrgCLIVersion {
+    private static let known = OrgLocked<[String: String?]>([:])
+
+    static func of(executable: String) -> String? {
+        let resolved = URL(fileURLWithPath: executable).resolvingSymlinksInPath().path
+        if let cached = known.value[resolved] { return cached }
+        let found = fromPath(resolved) ?? fromPackage(resolved)
+        known.mutate { $0[resolved] = found }
+        return found
+    }
+
+    static func fromPath(_ path: String) -> String? {
+        let parts = path.split(separator: "/").dropLast().map(String.init)
+        return parts.last { $0.range(of: #"^v?\d+(\.\d+)+([-+.][0-9A-Za-z.]+)?$"#, options: .regularExpression) != nil }
+            .map { $0.hasPrefix("v") ? String($0.dropFirst()) : $0 }
+    }
+
+    static func fromPackage(_ path: String) -> String? {
+        var folder = Path.dirname(path)
+        for _ in 0..<4 {
+            if let text = Files.readText(Path.join(folder, "package.json")), let json = try? JSON.parse(text),
+                let version = json["version"].stringValue,
+                version.range(of: #"^\d+(\.\d+)+"#, options: .regularExpression) != nil
+            {
+                return String(version.prefix(40))
+            }
+            let parent = Path.dirname(folder)
+            if parent == folder { break }
+            folder = parent
+        }
+        return nil
+    }
+}
+
 struct OrgCLIOutput {
     var status: Int32
     var stdout: String
@@ -165,19 +199,18 @@ enum OrgCLIProcess {
             input.fileHandleForWriting.write(Data(stdin.utf8))
             try? input.fileHandleForWriting.close()
         }
+        let processes = OrgRunProcesses(leader: process.processIdentifier)
         let deadline = Date().addingTimeInterval(timeout)
         var timedOut = false
         while process.isRunning {
             if Date() >= deadline {
                 timedOut = true
-                process.terminate()
                 break
             }
+            processes.watch()
             usleep(50_000)
         }
-        let grace = Date().addingTimeInterval(3)
-        while process.isRunning && Date() < grace { usleep(50_000) }
-        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        processes.end(grace: 3)
         process.waitUntilExit()
         out.fileHandleForReading.readabilityHandler = nil
         err.fileHandleForReading.readabilityHandler = nil
@@ -366,9 +399,121 @@ enum OrgCLIDetector {
     }
 }
 
+final class OrgCLITools {
+    static let maxRules = 128
+    static let maxSkills = 512
+    private let path: String
+    private let lock = NSLock()
+    private var rules: [String: [String]]
+    private var skillLists: [String: [String]]
+
+    init(root: String) {
+        path = Path.join(root, "cli-tools.json")
+        var loaded: [String: [String]] = [:]
+        var loadedSkills: [String: [String]] = [:]
+        if let text = Files.readText(path), let json = try? JSON.parse(text) {
+            for (kind, value) in json["servers"].object {
+                loaded[kind] = Array(
+                    value.array.compactMap(\.stringValue).filter(Self.isServerRule).prefix(Self.maxRules))
+            }
+            for (kind, value) in json["skills"].object {
+                loadedSkills[kind] = Array(
+                    Self.skillNames(value.array.compactMap(\.stringValue)).prefix(Self.maxSkills))
+            }
+        }
+        rules = loaded
+        skillLists = loadedSkills
+    }
+
+    static func isServerRule(_ rule: String) -> Bool {
+        guard rule.hasPrefix("mcp__"), rule.count > 5, rule.count <= 200 else { return false }
+        return rule.dropFirst(5).allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+            && !rule.dropFirst(5).contains("__")
+    }
+
+    static func serverRules(_ tools: [String]) -> [String] {
+        var found = Set<String>()
+        for tool in tools where tool.hasPrefix("mcp__") {
+            let rest = tool.dropFirst(5)
+            guard let end = rest.range(of: "__") else { continue }
+            let rule = "mcp__" + rest[..<end.lowerBound]
+            if isServerRule(rule) { found.insert(rule) }
+        }
+        return found.sorted()
+    }
+
+    func rules(for kind: OrgCLIKind) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return rules[kind.rawValue] ?? []
+    }
+
+    static func isSkillName(_ name: String) -> Bool {
+        guard (1...128).contains(name.count), let first = name.first, first.isASCII, first.isLetter || first.isNumber
+        else { return false }
+        return name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.:/".contains($0)) }
+    }
+
+    static func skillNames(_ names: [String]) -> [String] {
+        Array(Set(names.filter(isSkillName))).sorted()
+    }
+
+    static func isCodexServerName(_ name: String) -> Bool {
+        (1...64).contains(name.count)
+            && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+    }
+
+    func skills(for kind: OrgCLIKind) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return skillLists[kind.rawValue] ?? []
+    }
+
+    func learnSkills(_ kind: OrgCLIKind, _ seen: [String]) {
+        let valid = Self.skillNames(seen)
+        guard !valid.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let known = skillLists[kind.rawValue] ?? []
+        let merged = Array(Set(known).union(valid)).sorted().prefix(Self.maxSkills)
+        guard Array(merged) != known else { return }
+        skillLists[kind.rawValue] = Array(merged)
+        save()
+    }
+
+    func listing(for kind: OrgCLIKind) -> JSON {
+        ["skills": JSON(skills(for: kind)), "mcpServers": JSON(rules(for: kind).map { String($0.dropFirst(5)) })]
+    }
+
+    func learn(_ kind: OrgCLIKind, _ seen: [String]) {
+        let valid = seen.filter(Self.isServerRule)
+        guard !valid.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let known = rules[kind.rawValue] ?? []
+        let merged = Array(Set(known).union(valid)).sorted().prefix(Self.maxRules)
+        guard Array(merged) != known else { return }
+        rules[kind.rawValue] = Array(merged)
+        save()
+    }
+
+    private func save() {
+        var servers = JSONObject()
+        for (name, list) in rules.sorted(by: { $0.key < $1.key }) { servers[name] = JSON(list) }
+        var skills = JSONObject()
+        for (name, list) in skillLists.sorted(by: { $0.key < $1.key }) { skills[name] = JSON(list) }
+        let document: JSON = ["servers": .object(servers), "skills": .object(skills), "updatedAt": JSON(JS.isoNow())]
+        try? FileManager.default.createDirectory(atPath: Path.dirname(path), withIntermediateDirectories: true)
+        if (try? document.serialized().write(toFile: path, atomically: true, encoding: .utf8)) != nil {
+            chmod(path, 0o600)
+        }
+    }
+}
+
 struct OrgCLIInvocation {
     var arguments: [String]
     var stdin: String?
+    var environment: [String: String] = [:]
 }
 
 struct OrgCLIRequest {
@@ -385,17 +530,127 @@ struct OrgCLIRequest {
     var reasoningEffort: String?
     var extraAllowedTools: [String] = []
     var extraArguments: [String] = []
+    var mcpServers: [String] = []
+    var useMyMCP: Bool = false
+    var skillsOff: [String] = []
+    var codexServers: [String] = []
 }
 
 enum OrgCLICommand {
-    static func claudeTools(_ access: OrgCLIAccess, extra: [String]) -> [String] {
-        var tools = ["Bash(roachnet-org:*)", "Bash(curl:*)", "Read", "Grep", "Glob", "LS", "TodoWrite"]
+    static let noMCPServer = "roachnet-mcp-off"
+
+    static func claudeTools(_ access: OrgCLIAccess, extra: [String], mcpServers: [String] = []) -> [String] {
+        var tools = [
+            "Bash(roachnet-org:*)", "Bash(curl:*)", "Read", "Grep", "Glob", "LS", "TodoWrite", "Skill", "SlashCommand",
+        ]
         if access == .standard {
             tools += [
                 "Edit", "MultiEdit", "Write", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(ls:*)",
             ]
+            tools += mcpServers.filter(OrgCLITools.isServerRule)
         }
         return tools + extra
+    }
+
+    static func openCodeRules(_ request: OrgCLIRequest) -> String? {
+        guard request.access != .full else { return nil }
+        func rule(_ action: String, _ resource: String, _ effect: String) -> JSON {
+            ["action": JSON(action), "resource": JSON(resource), "effect": JSON(effect)]
+        }
+        var rules: [JSON] = [
+            rule("*", "*", "deny"),
+            rule("read", "*", "allow"), rule("read", "*.env", "deny"), rule("read", "*.env.*", "deny"),
+            rule("read", "*.env.example", "allow"),
+            rule("glob", "*", "allow"), rule("grep", "*", "allow"), rule("skill", "*", "allow"),
+            rule("shell", "roachnet-org *", "allow"), rule("shell", "curl *", "allow"),
+        ]
+        if request.access == .standard {
+            rules.append(rule("edit", "*", "allow"))
+            rules += ["git status", "git diff", "git log", "ls"].map { rule("shell", "\($0) *", "allow") }
+        }
+        let home = URL(fileURLWithPath: request.agentHome).standardizedFileURL
+        if home.path != URL(fileURLWithPath: request.cwd).standardizedFileURL.path {
+            for folder in Set([home.path, home.resolvingSymlinksInPath().path]).sorted() {
+                rules.append(rule("external_directory", folder + "/*", "allow"))
+            }
+        }
+        let config: JSON = ["permissions": JSON(rules), "agents": ["build": ["permissions": JSON(rules)]]]
+        return config.serialized()
+    }
+
+    static let codexMCPFeatures = ["plugins", "remote_plugin", "apps", "skill_mcp_dependency_install"]
+
+    static func codexMCPOff(_ request: OrgCLIRequest) -> [String] {
+        guard !(request.useMySetup && request.useMyMCP) else { return [] }
+        let servers = request.useMySetup ? request.codexServers.filter(OrgCLITools.isCodexServerName) : []
+        return servers.flatMap { ["-c", "mcp_servers.\($0).enabled=false"] }
+            + codexMCPFeatures.flatMap { ["-c", "features.\($0)=false"] }
+    }
+
+    static func codexSkillsOff(_ request: OrgCLIRequest) -> [String] {
+        let names = OrgCLITools.skillNames(request.skillsOff)
+        guard !names.isEmpty else { return [] }
+        return ["-c", "skills.config=[" + names.map { "{name=\"\($0)\",enabled=false}" }.joined(separator: ",") + "]"]
+    }
+
+    static func codexServers(environment: [String: String], cwd: String) -> (
+        names: [String], unsafe: Bool, inProject: Bool
+    ) {
+        let home =
+            environment["CODEX_HOME"]?.nilIfEmpty
+            ?? Path.join(environment["HOME"]?.nilIfEmpty ?? NSHomeDirectory(), ".codex")
+        let user = Path.join(home, "config.toml")
+        var names: [String] = []
+        var unsafe = false
+        if let text = Files.readText(user) {
+            names = SubscriptionModels.codexServerNames(config: text)
+            unsafe = codexServerTables(config: text) > names.count || codexServersUnnamed(config: text)
+        }
+        var inProject = false
+        var folder = URL(fileURLWithPath: cwd).standardizedFileURL.path
+        for _ in 0..<64 {
+            let file = Path.join(folder, ".codex", "config.toml")
+            if file != user, let text = Files.readText(file),
+                codexServerTables(config: text) > 0 || codexServersUnnamed(config: text)
+            {
+                inProject = true
+                break
+            }
+            let parent = Path.dirname(folder)
+            if parent == folder || parent.isEmpty { break }
+            folder = parent
+        }
+        return (names, unsafe, inProject)
+    }
+
+    static func codexServersUnnamed(config: String) -> Bool {
+        config.split(whereSeparator: \.isNewline).contains { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            return line.hasPrefix("[mcp_servers]")
+                || line.replacingOccurrences(of: " ", with: "").hasPrefix("mcp_servers=")
+                || (line.hasPrefix("[profiles.") && line.contains(".mcp_servers"))
+        }
+    }
+
+    static func codexServerTables(config: String) -> Int {
+        var raw = Set<String>()
+        for line in config.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let rest: Substring
+            if trimmed.hasPrefix("[mcp_servers.") {
+                rest = trimmed.dropFirst("[mcp_servers.".count)
+            } else if trimmed.hasPrefix("mcp_servers.") {
+                rest = trimmed.dropFirst("mcp_servers.".count)
+            } else {
+                continue
+            }
+            let name =
+                rest.hasPrefix("\"")
+                ? String(rest.dropFirst().prefix { $0 != "\"" })
+                : String(rest.prefix { $0 != "." && $0 != "]" && $0 != " " && $0 != "=" })
+            raw.insert(name)
+        }
+        return raw.count
     }
 
     static func invocation(_ request: OrgCLIRequest) -> OrgCLIInvocation {
@@ -414,13 +669,23 @@ enum OrgCLICommand {
                     claudeTools(.readOnly, extra: request.extraAllowedTools).joined(separator: ","),
                 ]
             case .standard:
+                let servers = request.useMySetup && request.useMyMCP ? request.mcpServers : []
                 args += [
                     "--permission-mode", "acceptEdits", "--allowedTools",
-                    claudeTools(.standard, extra: request.extraAllowedTools).joined(separator: ","),
+                    claudeTools(.standard, extra: request.extraAllowedTools, mcpServers: servers).joined(
+                        separator: ","),
                 ]
             }
             if request.cwd != request.agentHome { args += ["--add-dir", request.agentHome] }
-            if !request.useMySetup { args += ["--setting-sources", "project,local", "--strict-mcp-config"] }
+            if !request.useMySetup {
+                args += ["--setting-sources", "project,local", "--strict-mcp-config"]
+            } else if !request.useMyMCP {
+                args += ["--strict-mcp-config"]
+            }
+            let skillsOff = OrgCLITools.skillNames(request.skillsOff)
+            if !skillsOff.isEmpty {
+                args += ["--disallowedTools", skillsOff.map { "Skill(\($0))" }.joined(separator: ",")]
+            }
             args += ["--append-system-prompt", request.identity]
             return OrgCLIInvocation(arguments: args + request.extraArguments, stdin: request.task)
         case .codex:
@@ -441,6 +706,7 @@ enum OrgCLICommand {
                 if request.cwd != request.agentHome { args += ["--add-dir", request.agentHome] }
             }
             if !request.useMySetup { args += ["--ignore-user-config"] }
+            args += codexMCPOff(request) + codexSkillsOff(request)
             args += request.extraArguments + ["-"]
             return OrgCLIInvocation(arguments: args, stdin: request.identity + "\n\n---\n\n" + request.task)
         case .gemini:
@@ -452,19 +718,28 @@ enum OrgCLICommand {
             if let model { args += ["--model", model] }
             if let resume = request.resume { args += ["--resume", resume] }
             if request.cwd != request.agentHome { args += ["--include-directories", request.agentHome] }
+            args += ["--skip-trust", "--allowed-mcp-server-names", OrgCLICommand.noMCPServer]
             args += request.extraArguments + ["--prompt=" + request.identity + "\n\n---\n\n" + request.task]
             return OrgCLIInvocation(arguments: args, stdin: nil)
         case .opencode:
-            var args = ["run", "--format", "json"]
+            var args = ["run", "--standalone", "--format", "json"]
+            var environment: [String: String] = [:]
+            if let rules = openCodeRules(request) {
+                args += ["--agent", "build"]
+                environment["OPENCODE_CONFIG_CONTENT"] = rules
+            } else {
+                args.append("--auto")
+            }
             if let model { args += ["--model", model] }
             if let resume = request.resume { args += ["--session", resume] }
             args += request.extraArguments + [request.identity + "\n\n---\n\n" + request.task]
-            return OrgCLIInvocation(arguments: args, stdin: nil)
+            return OrgCLIInvocation(arguments: args, stdin: nil, environment: environment)
         case .cursor:
             var args = ["-p", "--output-format", "stream-json"]
             if let model { args += ["--model", model] }
             if let resume = request.resume { args += ["--resume", resume] }
             if request.access == .full { args += ["--force"] }
+            args += ["--trust"]
             args += request.extraArguments + [request.identity + "\n\n---\n\n" + request.task]
             return OrgCLIInvocation(arguments: args, stdin: nil)
         }
@@ -612,7 +887,26 @@ enum OrgCLIBriefing {
 }
 
 enum OrgCLIProbe {
-    static func test(_ kind: OrgCLIKind, _ body: OrgBody) -> JSON {
+    static func codexSkillNames(promptInput: String) -> [String] {
+        guard let json = try? JSON.parse(promptInput) else { return [] }
+        var names: [String] = []
+        for message in json.array {
+            for part in message["content"].array {
+                guard let text = part["text"].stringValue, let start = text.range(of: "### Available skills\n") else {
+                    continue
+                }
+                let section = text[start.upperBound...]
+                for line in section.split(separator: "\n") {
+                    if line.hasPrefix("</skills_instructions>") || line.hasPrefix("#") { break }
+                    guard line.hasPrefix("- "), let colon = line.range(of: ": ") else { continue }
+                    names.append(String(line[line.index(line.startIndex, offsetBy: 2)..<colon.lowerBound]))
+                }
+            }
+        }
+        return OrgCLITools.skillNames(names)
+    }
+
+    static func test(_ kind: OrgCLIKind, _ body: OrgBody, tools: OrgCLITools? = nil) -> JSON {
         let config = OrgBody(body.raw["adapterConfig"].isObject ? body.raw["adapterConfig"] : .object(JSONObject()))
         let override = config.string("command", max: 1_024)
         let status = OrgCLIDetector.detect(kind, override: override, refresh: true)
@@ -625,28 +919,45 @@ enum OrgCLIProbe {
         var extra: [String] = []
         if kind == .claude { extra = ["--no-session-persistence"] }
         if kind == .codex { extra = ["--ephemeral"] }
-        let request = OrgCLIRequest(
+        var request = OrgCLIRequest(
             kind: kind, identity: "RoachNet is checking that this agent can run.",
             task: "Reply with the single word ok.",
             model: config.string("model", max: 200), resume: nil, cwd: scratch, agentHome: scratch, access: .readOnly,
             useMySetup: config.bool("useMySetup") ?? true, claudeAgent: nil,
             reasoningEffort: config.string("reasoningEffort", max: 20),
             extraArguments: extra)
-        let invocation = OrgCLICommand.invocation(request)
+        request.useMyMCP = config.bool("useMyMCP") ?? false
         var environment = OrgCLIProcess.baseEnvironment(executable: path)
         for (key, value) in config.raw["env"].object {
             if let text = value.stringValue, !text.hasPrefix("secret:") { environment[key] = text }
         }
+        if kind == .codex, request.useMySetup, !request.useMyMCP {
+            let found = OrgCLICommand.codexServers(environment: environment, cwd: scratch)
+            if found.unsafe { request.useMySetup = false } else { request.codexServers = found.names }
+        }
+        let invocation = OrgCLICommand.invocation(request)
         let started = Date()
         let output = OrgCLIProcess.run(
-            path, invocation.arguments, environment: environment, cwd: scratch,
-            stdin: invocation.stdin, timeout: 180)
+            path, invocation.arguments,
+            environment: environment.merging(invocation.environment) { _, needed in needed },
+            cwd: scratch, stdin: invocation.stdin, timeout: 180)
         let latency = Int(Date().timeIntervalSince(started) * 1_000)
         let stream = OrgCLIStream(
             kind: kind, trace: nil, configuredModel: request.model,
             billing: status.authMethod == "api_key" ? "metered_api" : nil
         ) { _ in }
         for line in (output?.stdout ?? "").split(separator: "\n") { stream.feed(line) }
+        if request.useMySetup, request.useMyMCP, kind == .claude { tools?.learn(kind, stream.mcpToolRules) }
+        var skills = kind == .claude ? stream.skills : []
+        if kind == .codex, request.useMySetup,
+            let listing = OrgCLIProcess.run(
+                path, ["debug", "prompt-input"] + OrgCLICommand.codexMCPOff(request) + ["Reply with ok."],
+                environment: environment, cwd: scratch, timeout: 60),
+            listing.status == 0, !listing.timedOut
+        {
+            skills = codexSkillNames(promptInput: listing.stdout)
+        }
+        tools?.learnSkills(kind, skills)
         let failed =
             output == nil || output?.timedOut == true || output?.status != 0 || stream.reportedFailure
             || stream.reply == nil
@@ -665,6 +976,8 @@ enum OrgCLIProbe {
                 "cachedInput": JSON(usage.cachedInputTokens),
             ],
             "apiEquivalentUsd": JSON(stream.costUsd),
+            "mcpServers": JSON(stream.mcpToolRules.map { String($0.dropFirst(5)) }),
+            "skills": JSON(skills),
             "error": JSON(
                 failed
                     ? [problem, hint].compactMap { $0 }.joined(separator: " ").nilIfEmpty
@@ -674,6 +987,7 @@ enum OrgCLIProbe {
         if !failed, stream.billing == "subscription_included" || status.authMethod == "subscription" {
             json["signedIn"] = true
         }
+        if let tools { for (key, value) in tools.listing(for: kind).object { json[key] = value } }
         return .object(json)
     }
 }

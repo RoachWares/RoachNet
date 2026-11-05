@@ -350,6 +350,7 @@ struct RoachArcadeLibrary: Codable {
     var gamePortingToolkitRunnerPath: String
     var crossoverAppPath: String
     var wineRunnerPath: String
+    var emulatorJSRemoteApproved: String?
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -360,6 +361,7 @@ struct RoachArcadeLibrary: Codable {
         case gamePortingToolkitRunnerPath
         case crossoverAppPath
         case wineRunnerPath
+        case emulatorJSRemoteApproved
     }
 
     static var empty: RoachArcadeLibrary {
@@ -383,7 +385,8 @@ struct RoachArcadeLibrary: Codable {
         emulatorJSDataPath: String,
         gamePortingToolkitRunnerPath: String,
         crossoverAppPath: String,
-        wineRunnerPath: String
+        wineRunnerPath: String,
+        emulatorJSRemoteApproved: String? = nil
     ) {
         self.version = version
         self.games = games
@@ -393,6 +396,7 @@ struct RoachArcadeLibrary: Codable {
         self.gamePortingToolkitRunnerPath = gamePortingToolkitRunnerPath
         self.crossoverAppPath = crossoverAppPath
         self.wineRunnerPath = wineRunnerPath
+        self.emulatorJSRemoteApproved = emulatorJSRemoteApproved
     }
 
     init(from decoder: Decoder) throws {
@@ -410,6 +414,7 @@ struct RoachArcadeLibrary: Codable {
         crossoverAppPath =
             try container.decodeIfPresent(String.self, forKey: .crossoverAppPath) ?? "/Applications/CrossOver.app"
         wineRunnerPath = try container.decodeIfPresent(String.self, forKey: .wineRunnerPath) ?? ""
+        emulatorJSRemoteApproved = try container.decodeIfPresent(String.self, forKey: .emulatorJSRemoteApproved)
     }
 }
 

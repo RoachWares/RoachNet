@@ -742,7 +742,9 @@ final class RoachArchiveStore: ObservableObject {
             .path
             .lowercased()
 
-        return standardized.contains("/.smoke-work/")
+        return standardized.hasPrefix("/tmp/")
+            || standardized.hasPrefix("/private/tmp/")
+            || standardized.contains("/.smoke-work/")
             || standardized.contains("/roachnet-setup-smoke-")
             || standardized.contains("/roachnet-ios-companion-smoke-")
             || (standardized.contains("/var/folders/") && standardized.contains("roachnet"))

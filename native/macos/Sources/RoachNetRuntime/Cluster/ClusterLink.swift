@@ -6,6 +6,7 @@ final class ClusterLink {
     static let maxFrame = 96 << 20
     static let maxHandshakeFrame = 128
     static let defaultHandshakeSeconds: TimeInterval = 10
+    static let firstFrameSeconds: TimeInterval = 2
     let fd: Int32
     let remote: String
     private(set) var peerID = ""
@@ -194,7 +195,11 @@ final class ClusterLink {
     func handshakeAsResponder(key: ClusterKey, nodeID: Data) throws {
         beginHandshake()
         defer { endHandshake() }
+        let handshakeEnds = handshakeDeadline
+        let helloBy = Date().addingTimeInterval(ClusterLink.firstFrameSeconds)
+        handshakeDeadline = handshakeEnds.map { min($0, helloBy) } ?? helloBy
         let hello = try receiveFrame()
+        handshakeDeadline = handshakeEnds
         guard hello.count == 4 + 16 + 32, hello.prefix(4) == ClusterHandshake.magic else {
             throw ClusterError.protocolError("\(remote) isn't a RoachNet Cluster node.")
         }
@@ -270,7 +275,7 @@ final class ClusterListener {
         self.port = UInt16(bigEndian: actual.sin_port)
     }
 
-    func run(_ handle: @escaping (ClusterLink) -> Void) {
+    func run(admit: @escaping (String) -> Bool, handle: @escaping (ClusterLink) -> Void) {
         let thread = Thread { [weak self] in
             while let self, self.running {
                 var peer = sockaddr_in()
@@ -279,8 +284,12 @@ final class ClusterListener {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(self.fd, $0, &length) }
                 }
                 guard client >= 0 else { if errno == EINTR { continue } else { break } }
-                let remote = String(cString: inet_ntoa(peer.sin_addr)) + ":\(UInt16(bigEndian: peer.sin_port))"
-                let link = ClusterLink(fd: client, remote: remote)
+                let address = String(cString: inet_ntoa(peer.sin_addr))
+                guard admit(address) else {
+                    Darwin.close(client)
+                    continue
+                }
+                let link = ClusterLink(fd: client, remote: address + ":\(UInt16(bigEndian: peer.sin_port))")
                 Thread.detachNewThread { handle(link) }
             }
         }
@@ -298,11 +307,18 @@ final class ClusterListener {
 struct ClusterHandshakeGate {
     static let perAddress = 4
     static let total = 32
+    static let reserved = 8
+    static let maxKnown = 64
     private var counts: [String: Int] = [:]
-    private var inFlight = 0
+    private(set) var inFlight = 0
+    private var known: [String] = []
+
+    var knownCount: Int { known.count }
+    func isKnown(_ address: String) -> Bool { known.contains(address) }
 
     mutating func enter(_ address: String) -> Bool {
-        guard inFlight < Self.total, counts[address, default: 0] < Self.perAddress else { return false }
+        let places = isKnown(address) ? Self.total : Self.total - Self.reserved
+        guard inFlight < places, counts[address, default: 0] < Self.perAddress else { return false }
         counts[address, default: 0] += 1
         inFlight += 1
         return true
@@ -312,6 +328,12 @@ struct ClusterHandshakeGate {
         guard let count = counts[address] else { return }
         counts[address] = count > 1 ? count - 1 : nil
         inFlight -= 1
+    }
+
+    mutating func remember(_ address: String) {
+        known.removeAll { $0 == address }
+        known.append(address)
+        if known.count > Self.maxKnown { known.removeFirst(known.count - Self.maxKnown) }
     }
 
     static func address(of remote: String) -> String {

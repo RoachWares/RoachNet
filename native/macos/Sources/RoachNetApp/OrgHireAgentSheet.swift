@@ -13,6 +13,7 @@ struct OrgAdapterInfo: Decodable, Identifiable, Hashable {
         let error: String?
         let errorCode: String?
         let apiEquivalentUsd: Double?
+        let skills: [String]?
     }
 
     let type: String
@@ -30,6 +31,8 @@ struct OrgAdapterInfo: Decodable, Identifiable, Hashable {
     let signInHint: String
     let signInCommand: [String]
     let test: Test?
+    let skills: [String]?
+    let mcpServers: [String]?
 
     var id: String { type }
 }
@@ -38,6 +41,8 @@ struct OrgDeskAdapterConfig: Decodable, Hashable {
     let model: String?
     let access: String?
     let useMySetup: Bool?
+    let useMyMCP: Bool?
+    let skillsOff: [String]?
     let claudeAgent: String?
     let cwd: String?
     let reasoningEffort: String?
@@ -86,6 +91,9 @@ struct OrgHireAgentSheet: View {
     @State private var model = ""
     @State private var access = "standard"
     @State private var useMySetup = true
+    @State private var useMyMCP = false
+    @State private var skillsOff: Set<String> = []
+    @State private var skillFilter = ""
     @State private var claudeAgent = ""
     @State private var cwd = ""
     @State private var reasoningEffort = ""
@@ -196,9 +204,11 @@ struct OrgHireAgentSheet: View {
                 }
                 .labelsHidden()
                 .frame(width: 300)
-                .onChange(of: runtime) { _, _ in
+                .onChange(of: runtime) { _, newValue in
                     test = nil
                     message = nil
+                    skillFilter = ""
+                    skillsOff = newValue == editing?.adapterType ? Set(editing?.adapterConfig?.skillsOff ?? []) : []
                 }
                 .accessibilityIdentifier("org.hire.runtime")
                 Text(runtimeBlurb)
@@ -245,7 +255,9 @@ struct OrgHireAgentSheet: View {
                                         .font(.roach(size: 12, weight: .semibold))
                                         .foregroundStyle(RoachPalette.text)
                                     Text(
-                                        "On loads your own hooks, plugins, skills and MCP servers. Off runs a clean agent, which is quicker and uses fewer tokens."
+                                        runtime == "claude_local"
+                                            ? "On loads your own settings, hooks, plugins and skills, and the agent can use your skills at every level. Off runs a clean agent, which is quicker and uses fewer tokens."
+                                            : "On loads your own config, hooks, plugins and skills. Off runs a clean agent, which is quicker and uses fewer tokens."
                                     )
                                     .font(.roach(size: 11, weight: .medium))
                                     .foregroundStyle(RoachPalette.muted)
@@ -253,6 +265,22 @@ struct OrgHireAgentSheet: View {
                                 }
                             }
                             .toggleStyle(.switch)
+                            .accessibilityIdentifier("org.hire.setup")
+                            Toggle(isOn: $useMyMCP) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Use your MCP tools")
+                                        .font(.roach(size: 12, weight: .semibold))
+                                        .foregroundStyle(RoachPalette.text)
+                                    Text(mcpHelp)
+                                        .font(.roach(size: 11, weight: .medium))
+                                        .foregroundStyle(RoachPalette.muted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .disabled(!useMySetup)
+                            .accessibilityIdentifier("org.hire.mcp")
+                            skillSwitches(adapter)
                         }
                         if runtime == "claude_local", !adapter.agents.isEmpty {
                             Picker("Custom agent", selection: $claudeAgent) {
@@ -277,6 +305,81 @@ struct OrgHireAgentSheet: View {
                 if let test { testResult(test) }
             }
         }
+    }
+
+    private var mcpHelp: String {
+        if !useMySetup { return "MCP tools come from your setup, so they need it on." }
+        if runtime == "claude_local" {
+            return useMyMCP
+                ? "Starts the MCP servers in your setup. On Standard and Full the agent can call their tools without asking."
+                : "Off starts none of the MCP servers in your setup."
+        }
+        return useMyMCP
+            ? "Starts the MCP servers, plugins and apps in your Codex setup, and the agent can call their tools."
+            : "Off starts none of the MCP servers in your Codex setup, and leaves your plugins and apps out too, since they can start one. Your skills folders still load."
+    }
+
+    @ViewBuilder
+    private func skillSwitches(_ adapter: OrgAdapterInfo) -> some View {
+        let known = Set(adapter.skills ?? []).union(test?.skills ?? []).union(skillsOff).sorted()
+        let filter = skillFilter.trimmingCharacters(in: .whitespaces).lowercased()
+        let shown = filter.isEmpty ? known : known.filter { $0.lowercased().contains(filter) }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Skills")
+                    .font(.roach(size: 12, weight: .semibold))
+                    .foregroundStyle(RoachPalette.text)
+                if !known.isEmpty {
+                    Text("\(known.filter { !skillsOff.contains($0) }.count) of \(known.count) on")
+                        .font(.roach(size: 11, weight: .medium))
+                        .foregroundStyle(RoachPalette.muted)
+                }
+                Spacer()
+                if !shown.isEmpty {
+                    Button("All on") { skillsOff.subtract(shown) }
+                        .buttonStyle(RoachSecondaryButtonStyle())
+                    Button("All off") { skillsOff.formUnion(shown) }
+                        .buttonStyle(RoachSecondaryButtonStyle())
+                }
+            }
+            if known.isEmpty {
+                Text(
+                    "Your skills show up here after a Test or this agent's first run, each with a switch. A skill you switch off is refused to this agent."
+                )
+                .font(.roach(size: 11, weight: .medium))
+                .foregroundStyle(RoachPalette.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                if known.count > 8 {
+                    TextField("Filter skills", text: $skillFilter)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 260)
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(shown, id: \.self) { name in
+                            Toggle(
+                                isOn: Binding(
+                                    get: { !skillsOff.contains(name) },
+                                    set: { on in
+                                        if on { skillsOff.remove(name) } else { skillsOff.insert(name) }
+                                    })
+                            ) {
+                                Text(name)
+                                    .font(.roach(size: 11, design: .monospaced))
+                                    .foregroundStyle(RoachPalette.text)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+        }
+        .accessibilityIdentifier("org.hire.skills")
     }
 
     private func status(_ adapter: OrgAdapterInfo) -> some View {
@@ -448,6 +551,8 @@ struct OrgHireAgentSheet: View {
             model = saved?.model ?? ""
             access = saved?.access ?? "standard"
             useMySetup = saved?.useMySetup ?? true
+            useMyMCP = saved?.useMyMCP ?? false
+            skillsOff = Set(saved?.skillsOff ?? [])
             claudeAgent = saved?.claudeAgent ?? ""
             cwd = saved?.cwd ?? ""
             reasoningEffort = saved?.reasoningEffort ?? ""
@@ -486,6 +591,8 @@ struct OrgHireAgentSheet: View {
         default:
             body["access"] = access
             body["useMySetup"] = useMySetup
+            body["useMyMCP"] = useMyMCP
+            if !skillsOff.isEmpty { body["skillsOff"] = skillsOff.sorted() }
             body["timeoutSec"] = 1_800
             if !claudeAgent.isEmpty { body["claudeAgent"] = claudeAgent }
             if !reasoningEffort.isEmpty { body["reasoningEffort"] = reasoningEffort }

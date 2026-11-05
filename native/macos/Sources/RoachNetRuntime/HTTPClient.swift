@@ -29,13 +29,18 @@ public enum HTTPClient {
         headers: [String: String] = [:],
         body: Data? = nil,
         timeoutMs: Int = 5_000,
-        maxResponseBytes: Int? = nil
+        maxResponseBytes: Int? = nil,
+        httpsOnly: Bool = false
     ) throws -> HTTPClientResponse {
         guard let url = URL(string: urlString) else {
             throw RuntimeError("Invalid URL: \(WebURL(urlString)?.redacted ?? "unreadable")")
         }
         guard url.user == nil, url.password == nil else {
             throw RuntimeError("RoachNet doesn't send requests to an address that carries a user name or password.")
+        }
+        if httpsOnly, url.scheme?.lowercased() != "https" {
+            throw RuntimeError(
+                "RoachNet sends this request over https only, and \(WebURL.display(urlString)) isn't https.")
         }
         var request = URLRequest(
             url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Double(timeoutMs) / 1000)
@@ -64,6 +69,7 @@ public enum HTTPClient {
                 semaphore.signal()
             }
         }
+        if httpsOnly { RedirectGuard.markHttpsOnly(task) }
         task.resume()
         let deadline = DispatchTime.now() + .milliseconds(timeoutMs + 250)
         if semaphore.wait(timeout: deadline) == .timedOut {
@@ -189,6 +195,7 @@ public final class StreamingDownload: NSObject, URLSessionDataDelegate, @uncheck
     private let headers: [String: String]
     private let maxBytes: Int64
     private let resumeFrom: Int64
+    let httpsOnly: Bool
     private let onResponse: ((Bool) throws -> Void)?
     private let onChunk: (Data, Progress) throws -> Void
     private let semaphore = DispatchSemaphore(value: 0)
@@ -203,13 +210,14 @@ public final class StreamingDownload: NSObject, URLSessionDataDelegate, @uncheck
     private var stallSeconds = 0
 
     public init(
-        url: URL, headers: [String: String], maxBytes: Int64, resumeFrom: Int64 = 0,
+        url: URL, headers: [String: String], maxBytes: Int64, resumeFrom: Int64 = 0, httpsOnly: Bool = false,
         onResponse: ((Bool) throws -> Void)? = nil, onChunk: @escaping (Data, Progress) throws -> Void
     ) {
         self.url = url
         self.headers = headers
         self.maxBytes = maxBytes
         self.resumeFrom = max(0, resumeFrom)
+        self.httpsOnly = httpsOnly
         self.onResponse = onResponse
         self.onChunk = onChunk
     }
@@ -230,6 +238,11 @@ public final class StreamingDownload: NSObject, URLSessionDataDelegate, @uncheck
             throw RuntimeError(
                 "RoachNet doesn't send requests to an address that carries a user name or password.", statusCode: 400)
         }
+        if httpsOnly, url.scheme?.lowercased() != "https" {
+            throw RuntimeError(
+                "RoachNet downloads this over https only, and \(WebURL.display(url.absoluteString)) isn't https.",
+                statusCode: 400)
+        }
         let stall = max(1, min(stallTimeoutMs, totalTimeoutMs))
         stallSeconds = max(1, stall / 1000)
         let configuration = URLSessionConfiguration.ephemeral
@@ -248,6 +261,7 @@ public final class StreamingDownload: NSObject, URLSessionDataDelegate, @uncheck
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         }
         let task = session.dataTask(with: request)
+        if httpsOnly { RedirectGuard.markHttpsOnly(task) }
         self.task = task
         task.resume()
         let waitResult = semaphore.wait(timeout: .now() + .milliseconds(totalTimeoutMs) + .seconds(15))
@@ -373,7 +387,9 @@ public final class StreamingDownload: NSObject, URLSessionDataDelegate, @uncheck
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        if let reason = RedirectGuard.decide(task, response, request, completionHandler), failure == nil {
+        if let reason = RedirectGuard.decide(task, response, request, httpsOnly: httpsOnly, completionHandler),
+            failure == nil
+        {
             failure = RuntimeError("The download was redirected to \(reason).", statusCode: 403)
         }
     }

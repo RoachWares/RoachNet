@@ -60,6 +60,28 @@ struct RoachArcadeView: View {
             }
         }
         .padding(.bottom, 16)
+        .alert(
+            "Load the player from EmulatorJS?",
+            isPresented: Binding(
+                get: { store.playerConsent != nil },
+                set: { shown in
+                    if !shown, store.playerConsent != nil { store.declinePlayer() }
+                }
+            ),
+            presenting: store.playerConsent
+        ) { consent in
+            Button("Load from EmulatorJS") { store.allowPlayer(consent) }
+            Button("Choose a Folder…") {
+                Task { @MainActor in
+                    if let folder = chooseFolder(title: "Choose the folder with EmulatorJS's data") {
+                        store.usePlayerFolder(folder, for: consent)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { store.declinePlayer() }
+        } message: { consent in
+            Text(RoachArcadeLibraryStore.playerConsentMessage(title: consent.title, address: consent.address))
+        }
     }
 
     private var header: some View {
@@ -143,20 +165,25 @@ struct RoachArcadeView: View {
                 arcadeImportButtons
                 Spacer(minLength: 0)
             }
+            .disabled(store.isScanning)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     arcadeImportButtons
                 }
             }
+            .disabled(store.isScanning)
         }
     }
 
     @ViewBuilder
     private var arcadeImportButtons: some View {
         Button {
-            if let url = chooseFolder(title: "Choose an ES-DE library folder") {
-                store.importESDELibrary(url)
+            if let url = chooseFolder(
+                title: "Choose an ES-DE library folder",
+                message: "Usually the ES-DE folder in your home folder."
+            ) {
+                store.startScan(.esde, folder: url)
             }
         } label: {
             Label("Import ES-DE…", systemImage: "square.grid.3x3.fill")
@@ -166,7 +193,7 @@ struct RoachArcadeView: View {
 
         Button {
             if let url = chooseFolder(title: "Choose a ROM folder") {
-                store.importROMFolder(url)
+                store.startScan(.roms, folder: url)
             }
         } label: {
             Label("Add ROMs…", systemImage: "rectangle.on.rectangle.circle.fill")
@@ -233,7 +260,7 @@ struct RoachArcadeView: View {
     private var libraryColumn: some View {
         RoachInsetPanel {
             VStack(alignment: .leading, spacing: 12) {
-                RoachSectionHeader("Library", title: "Game shelf", detail: store.statusLine)
+                RoachSectionHeader("Library", title: "Game shelf", detail: store.scanLine ?? store.statusLine)
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         TextField("Search games", text: $store.searchText)
@@ -747,6 +774,22 @@ struct RoachArcadeView: View {
                                 .frame(width: 24, height: 24)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityRepresentation {
+                            let cheatID = cheat.id
+                            let gameID = game.id
+                            let enabled = cheat.enabled
+                            Toggle(
+                                RoachArcadeCheatWords.switchLabel(cheat),
+                                isOn: Binding(
+                                    get: { enabled },
+                                    set: { on in
+                                        if on != enabled { store.toggleCheat(cheatID, for: gameID) }
+                                    }
+                                )
+                            )
+                            .toggleStyle(.checkbox)
+                        }
+                        .accessibilityHint(Text(RoachArcadeCheatWords.switchHint(cheat)))
                         VStack(alignment: .leading, spacing: 3) {
                             Text(cheat.name)
                                 .font(.roach(size: 13, weight: .semibold))
@@ -760,6 +803,7 @@ struct RoachArcadeView: View {
                             store.deleteCheat(cheat.id, from: game.id)
                         }
                         .buttonStyle(RoachSecondaryButtonStyle())
+                        .accessibilityLabel(Text(RoachArcadeCheatWords.removeLabel(cheat)))
                     }
                     .padding(12)
                     .background(
@@ -775,11 +819,13 @@ struct RoachArcadeView: View {
         arcadeTextField("Cheat name", text: $newCheatName)
         arcadeTextField("Code", text: $newCheatCode, monospaced: true)
         Button("Add") {
-            store.addCheat(to: game.id, name: newCheatName, code: newCheatCode)
-            newCheatName = ""
-            newCheatCode = ""
+            if store.addCheat(to: game.id, name: newCheatName, code: newCheatCode) {
+                newCheatName = ""
+                newCheatCode = ""
+            }
         }
         .buttonStyle(RoachSecondaryButtonStyle())
+        .accessibilityLabel(Text(RoachArcadeCheatWords.addLabel))
     }
 
     private func modsPanel(_ game: RoachArcadeGame) -> some View {
@@ -1033,9 +1079,10 @@ struct RoachArcadeView: View {
             )
     }
 
-    private func chooseFolder(title: String) -> URL? {
+    private func chooseFolder(title: String, message: String? = nil) -> URL? {
         let panel = NSOpenPanel()
         panel.title = title
+        if let message { panel.message = message }
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false

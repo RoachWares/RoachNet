@@ -258,7 +258,7 @@ public enum RuntimeBuildInfo {
         let launchedAs = Bundle.main.executablePath ?? Path.resolve(CommandLine.arguments.first ?? "")
         return Files.realpath(launchedAs) ?? launchedAs
     }
-    public static let version = "1.1.3"
+    public static let version = "1.1.4"
     public static let executableName = "roachnet-runtime"
 
     public static var sourceCommit: String? {

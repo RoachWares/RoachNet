@@ -20,6 +20,10 @@ final class OrgCLIStream {
     private(set) var toolCalls = 0
     private(set) var rateLimit: JSON = .null
     private(set) var sawResult = false
+    private(set) var mcpToolRules: [String] = []
+    private(set) var skills: [String] = []
+    private(set) var unrecognized: [String: Int] = [:]
+    private(set) var cliVersion: String?
 
     private var generation: ObservationHandle?
     private var generationKey: String?
@@ -71,6 +75,11 @@ final class OrgCLIStream {
         }
         lock.lock()
         defer { lock.unlock() }
+        let type = event["type"].stringValue ?? ""
+        if !Self.knownEvents(kind).contains(type) {
+            let name = type.isEmpty ? "(no type)" : String(type.prefix(64))
+            if unrecognized[name] != nil || unrecognized.count < 16 { unrecognized[name, default: 0] += 1 }
+        }
         switch kind {
         case .claude: claude(event)
         case .cursor: cursor(event)
@@ -78,6 +87,37 @@ final class OrgCLIStream {
         case .gemini: gemini(event)
         case .opencode: opencode(event)
         }
+    }
+
+    static func knownEvents(_ kind: OrgCLIKind) -> Set<String> {
+        switch kind {
+        case .claude:
+            return [
+                "system", "assistant", "user", "result", "stream_event", "rate_limit_event", "tool_progress",
+                "auth_status",
+            ]
+        case .cursor: return ["system", "user", "assistant", "thinking", "tool_call", "result"]
+        case .codex:
+            return [
+                "thread.started", "turn.started", "turn.completed", "turn.failed", "item.started", "item.updated",
+                "item.completed", "error",
+            ]
+        case .gemini: return ["init", "message", "tool_use", "tool_result", "error", "result"]
+        case .opencode: return ["step_start", "text", "reasoning", "tool_use", "step_finish", "error"]
+        }
+    }
+
+    func unrecognizedNotice(version: String?) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !unrecognized.isEmpty else { return nil }
+        let total = unrecognized.values.reduce(0, +)
+        let types = unrecognized.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.prefix(4).map {
+            $0.key
+        }.joined(separator: ", ")
+        let cli = version.map { "\(kind.label) \($0)" } ?? kind.label
+        return "\(cli) sent output RoachNet doesn't recognize (\(total) event\(total == 1 ? "" : "s"): \(types)). "
+            + "Its replies still arrive, but usage, cost or tool calls may be missing until RoachNet is updated for this version."
     }
 
     func finish(failed: Bool, message: String?) {
@@ -93,9 +133,12 @@ final class OrgCLIStream {
         case "system" where event["subtype"].stringValue == "init":
             sessionId = event["session_id"].stringValue ?? sessionId
             model = event["model"].stringValue ?? model
+            cliVersion = event["claude_code_version"].stringValue.map { String($0.prefix(40)) } ?? cliVersion
             if let source = event["apiKeySource"].stringValue {
                 billing = source == "none" ? "subscription_included" : "metered_api"
             }
+            mcpToolRules = OrgCLITools.serverRules(event["tools"].array.compactMap(\.stringValue))
+            skills = OrgCLITools.skillNames(event["skills"].array.compactMap(\.stringValue))
             log("session \(sessionId ?? "?") · \(model ?? "default model")")
         case "assistant":
             let message = event["message"]
